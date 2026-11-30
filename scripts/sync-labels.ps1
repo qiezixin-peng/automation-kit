@@ -11,29 +11,6 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-function Add-JsonLabelsToList {
-    param(
-        [Parameter(Mandatory = $true)]
-        [System.Collections.Generic.List[object]]$Target,
-        [Parameter(Mandatory = $true)]
-        [string]$JsonText
-    )
-    $parsed = $JsonText | ConvertFrom-Json
-    if ($null -eq $parsed) {
-        return
-    }
-    if ($parsed -is [System.Array]) {
-        foreach ($entry in $parsed) {
-            if ($null -ne $entry) {
-                $Target.Add($entry)
-            }
-        }
-    }
-    else {
-        $Target.Add($parsed)
-    }
-}
-
 $KitRoot = Split-Path -Parent $PSScriptRoot
 $DefaultLabelsPath = Join-Path $KitRoot "labels.json"
 
@@ -42,7 +19,17 @@ if (-not (Test-Path -LiteralPath $DefaultLabelsPath)) {
 }
 
 $labels = New-Object 'System.Collections.Generic.List[object]'
-Add-JsonLabelsToList -Target $labels -JsonText (Get-Content -LiteralPath $DefaultLabelsPath -Raw -Encoding UTF8)
+$defaultParsed = (Get-Content -LiteralPath $DefaultLabelsPath -Raw -Encoding UTF8) | ConvertFrom-Json
+if ($null -ne $defaultParsed) {
+    if ($defaultParsed -is [System.Array]) {
+        foreach ($entry in $defaultParsed) {
+            if ($null -ne $entry) { [void]$labels.Add($entry) }
+        }
+    }
+    else {
+        [void]$labels.Add($defaultParsed)
+    }
+}
 
 if (-not [string]::IsNullOrWhiteSpace($ExtraLabelsJson)) {
     if (Test-Path -LiteralPath $ExtraLabelsJson) {
@@ -51,7 +38,17 @@ if (-not [string]::IsNullOrWhiteSpace($ExtraLabelsJson)) {
     else {
         $extraRaw = $ExtraLabelsJson
     }
-    Add-JsonLabelsToList -Target $labels -JsonText $extraRaw
+    $extraParsed = $extraRaw | ConvertFrom-Json
+    if ($null -ne $extraParsed) {
+        if ($extraParsed -is [System.Array]) {
+            foreach ($entry in $extraParsed) {
+                if ($null -ne $entry) { [void]$labels.Add($entry) }
+            }
+        }
+        else {
+            [void]$labels.Add($extraParsed)
+        }
+    }
 }
 
 Write-Host "准备向仓库 [$Repo] 同步 $($labels.Count) 个标签..."
