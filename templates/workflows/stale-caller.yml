@@ -1,0 +1,17 @@
+name: Stale Maintenance
+
+on:
+  schedule:
+    - cron: "0 2 * * 0" # 每周日北京时间 10:00
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  stale:
+    uses: qiezixin-peng/automation-kit/.github/workflows/stale-maintenance.yml@main
+    with:
+      days_before_stale: 45
+      days_before_close: 14

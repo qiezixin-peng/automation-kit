@@ -1,0 +1,24 @@
+name: 新功能需求 (Feature)
+description: 提交新功能、能力扩展或流程优化需求
+title: "[Feature] "
+labels: ["type:feature", "status:triage"]
+body:
+  - type: textarea
+    id: value
+    attributes:
+      label: 目标与价值
+      description: 要解决什么问题？预期收益是什么？
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 预期改动范围
+      description: 涉及哪些模块、CLI 命令或接口？有哪些明确边界？
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      description: 如何判断该需求已完成（如命令行输出、测试用例、行为表现）
+    validations:
+      required: true

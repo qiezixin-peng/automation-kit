@@ -1,0 +1,72 @@
+[
+  {
+    "name": "type:feature",
+    "color": "0e8a16",
+    "description": "新功能需求"
+  },
+  {
+    "name": "type:bug",
+    "color": "d73a4a",
+    "description": "缺陷与故障"
+  },
+  {
+    "name": "type:ops",
+    "color": "e99695",
+    "description": "巡检告警与运维事项"
+  },
+  {
+    "name": "type:chore",
+    "color": "bfdadc",
+    "description": "依赖升级与工程杂项"
+  },
+  {
+    "name": "priority:p0",
+    "color": "b60205",
+    "description": "紧急阻断"
+  },
+  {
+    "name": "priority:p1",
+    "color": "d93f0b",
+    "description": "高优先级"
+  },
+  {
+    "name": "priority:p2",
+    "color": "fbca04",
+    "description": "常规优先级"
+  },
+  {
+    "name": "status:triage",
+    "color": "ededed",
+    "description": "待分诊"
+  },
+  {
+    "name": "status:in-progress",
+    "color": "1d76db",
+    "description": "处理中"
+  },
+  {
+    "name": "status:waiting-review",
+    "color": "5319e7",
+    "description": "等待审核 PR"
+  },
+  {
+    "name": "status:blocked",
+    "color": "b60205",
+    "description": "受阻等待输入"
+  },
+  {
+    "name": "ai:plan",
+    "color": "0075ca",
+    "description": "预留：AI 分析并输出方案"
+  },
+  {
+    "name": "ai:implement",
+    "color": "6f42c1",
+    "description": "预留：AI 实现并提 PR"
+  },
+  {
+    "name": "ops:doctor",
+    "color": "006b75",
+    "description": "运维诊断标签"
+  }
+]

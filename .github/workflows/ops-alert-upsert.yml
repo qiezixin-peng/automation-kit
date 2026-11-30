@@ -1,0 +1,202 @@
+name: Ops Alert Upsert
+
+on:
+  workflow_call:
+    inputs:
+      alert_key:
+        description: "Unique stable key to deduplicate alert issues"
+        required: true
+        type: string
+      alert_title:
+        description: "Title suffix for the alert issue"
+        required: true
+        type: string
+      check_status:
+        description: "Check outcome: success or failure"
+        required: true
+        type: string
+      summary:
+        description: "Diagnostic summary or failed step breakdown"
+        required: false
+        type: string
+        default: ""
+      run_url:
+        description: "URL to the workflow run"
+        required: true
+        type: string
+      extra_labels:
+        description: "Comma-separated extra labels for newly created alert issues"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  upsert-alert:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Upsert or resolve ops alert issue
+        uses: actions/github-script@v7
+        env:
+          ALERT_KEY: ${{ inputs.alert_key }}
+          ALERT_TITLE: ${{ inputs.alert_title }}
+          CHECK_STATUS: ${{ inputs.check_status }}
+          SUMMARY: ${{ inputs.summary }}
+          RUN_URL: ${{ inputs.run_url }}
+          EXTRA_LABELS: ${{ inputs.extra_labels }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const alertKey = (process.env.ALERT_KEY || '').trim();
+            const alertTitle = (process.env.ALERT_TITLE || '巡检告警').trim();
+            const checkStatus = (process.env.CHECK_STATUS || '').trim().toLowerCase();
+            const summary = (process.env.SUMMARY || '').trim() || '未提供详细摘要，请点击运行链接查看完整日志。';
+            const runUrl = (process.env.RUN_URL || '').trim();
+            const extraLabels = (process.env.EXTRA_LABELS || '')
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean);
+
+            if (!alertKey) {
+              core.setFailed('alert_key must not be empty');
+              return;
+            }
+            if (checkStatus !== 'success' && checkStatus !== 'failure') {
+              core.setFailed(`Unsupported check_status: ${checkStatus}`);
+              return;
+            }
+
+            const marker = `<!-- ops-alert-key:${alertKey} -->`;
+            const openOpsIssues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: 'open',
+              labels: 'type:ops',
+              per_page: 100,
+            });
+
+            const existing = openOpsIssues.find(
+              (issue) =>
+                !issue.pull_request &&
+                typeof issue.body === 'string' &&
+                issue.body.includes(marker)
+            );
+
+            if (checkStatus === 'failure') {
+              if (!existing) {
+                const labels = Array.from(
+                  new Set(['type:ops', 'priority:p1', 'status:triage', ...extraLabels])
+                );
+                const body = [
+                  marker,
+                  `## 巡检失败摘要`,
+                  '',
+                  summary,
+                  '',
+                  `## 排查信息`,
+                  `- **告警标识**：\`${alertKey}\``,
+                  `- **触发仓库**：\`${owner}/${repo}\``,
+                  `- **运行日志**：${runUrl}`,
+                  '',
+                  `> 修复后重新运行巡检工作流并全部通过，本告警单将自动回评并关闭。`,
+                ].join('\n');
+
+                const created = await github.rest.issues.create({
+                  owner,
+                  repo,
+                  title: `[巡检告警] ${alertTitle}`,
+                  body,
+                  labels,
+                });
+                await core.summary
+                  .addHeading('Ops Alert Created')
+                  .addRaw(`已创建告警单 #${created.data.number}: ${created.data.html_url}`, true)
+                  .write();
+                return;
+              }
+
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: existing.number,
+                per_page: 100,
+              });
+              const alreadyLoggedRun =
+                runUrl &&
+                ((typeof existing.body === 'string' && existing.body.includes(runUrl)) ||
+                  comments.some((c) => typeof c.body === 'string' && c.body.includes(runUrl)));
+
+              if (alreadyLoggedRun) {
+                core.info(`Alert #${existing.number} already recorded run ${runUrl}; skipping comment.`);
+                return;
+              }
+
+              const commentBody = [
+                `⚠️ 最新一次定时巡检仍失败。`,
+                '',
+                summary,
+                '',
+                `- **运行日志**：${runUrl}`,
+              ].join('\n');
+
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: existing.number,
+                body: commentBody,
+              });
+              await core.summary
+                .addHeading('Ops Alert Updated')
+                .addRaw(`已更新既有告警单 #${existing.number}: ${existing.html_url}`, true)
+                .write();
+              return;
+            }
+
+            if (!existing) {
+              await core.summary
+                .addHeading('Ops Health Check')
+                .addRaw('巡检正常，无需建单。', true)
+                .write();
+              return;
+            }
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: existing.number,
+              body: [
+                `✅ 巡检已恢复正常，自动关闭本告警单。`,
+                '',
+                `- **恢复验证运行**：${runUrl}`,
+              ].join('\n'),
+            });
+
+            for (const labelToRemove of ['status:triage', 'status:in-progress']) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: existing.number,
+                  name: labelToRemove,
+                });
+              } catch (err) {
+                if (err.status !== 404) {
+                  core.warning(`Failed removing ${labelToRemove}: ${err.message}`);
+                }
+              }
+            }
+
+            await github.rest.issues.update({
+              owner,
+              repo,
+              issue_number: existing.number,
+              state: 'closed',
+              state_reason: 'completed',
+            });
+            await core.summary
+              .addHeading('Ops Alert Resolved')
+              .addRaw(`已自动恢复并关闭告警单 #${existing.number}: ${existing.html_url}`, true)
+              .write();

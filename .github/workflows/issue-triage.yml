@@ -1,0 +1,128 @@
+name: Issue Triage
+
+on:
+  workflow_call:
+    inputs:
+      stage:
+        description: "Repository stage: dev or maintenance"
+        required: false
+        type: string
+        default: maintenance
+      project_url:
+        description: "Optional GitHub Project v2 URL for auto-add"
+        required: false
+        type: string
+        default: ""
+      welcome_hint:
+        description: "Optional extra hint appended to the welcome comment"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      PROJECT_TOKEN:
+        description: "Optional PAT with project write scope for cross-repo Project v2 sync"
+        required: false
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    if: github.actor != 'github-actions[bot]' && !github.event.issue.pull_request
+    steps:
+      - name: Label and post triage guide
+        uses: actions/github-script@v7
+        env:
+          STAGE: ${{ inputs.stage }}
+          WELCOME_HINT: ${{ inputs.welcome_hint }}
+          PROJECT_URL: ${{ inputs.project_url }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issueNumber = context.issue.number;
+            const stageRaw = (process.env.STAGE || 'maintenance').trim();
+            const stageLabel = stageRaw === 'dev' ? '开发中' : '维护中';
+            const welcomeHint = (process.env.WELCOME_HINT || '').trim();
+            const projectUrl = (process.env.PROJECT_URL || '').trim();
+
+            const { data: currentLabels } = await github.rest.issues.listLabelsOnIssue({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              per_page: 100,
+            });
+            const labelNames = new Set(currentLabels.map((l) => l.name));
+
+            const hasStatusLabel = Array.from(labelNames).some((name) => name.startsWith('status:'));
+            if (!hasStatusLabel) {
+              try {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  labels: ['status:triage'],
+                });
+              } catch (err) {
+                core.warning(`Failed to add status:triage label: ${err.message}`);
+              }
+            }
+
+            if (labelNames.has('type:ops')) {
+              core.info('Issue has type:ops label; skipping triage welcome comment.');
+              return;
+            }
+
+            const marker = '<!-- automation-kit:triage-welcome -->';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: issueNumber,
+              per_page: 100,
+            });
+            if (comments.some((c) => typeof c.body === 'string' && c.body.includes(marker))) {
+              core.info('Triage welcome comment already exists; skipping.');
+              return;
+            }
+
+            const lines = [
+              marker,
+              `已收到本 Issue（仓库阶段：**${stageLabel}**），已自动标记为 \`status:triage\`。`,
+              '',
+              '- **优先级标记**：可按紧急程度补充 `priority:p0` / `priority:p1` / `priority:p2`',
+              `- **关联 PR 收口**：提交 PR 时在正文加上 \`Closes #${issueNumber}\`，合并后本 Issue 将自动关闭`,
+              '- **AI 协作预留标签**：后续接入 AI 自动化后，可使用 `ai:plan`（仅分析出方案）或 `ai:implement`（实现并提 PR）',
+            ];
+            if (projectUrl) {
+              lines.push(`- **总看板**：[个人研发与运维总控台](${projectUrl})`);
+            }
+            if (welcomeHint) {
+              lines.push('', `> ${welcomeHint}`);
+            }
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              body: lines.join('\n'),
+            });
+
+      - name: Add issue to GitHub Project
+        if: ${{ inputs.project_url != '' && secrets.PROJECT_TOKEN != '' }}
+        uses: actions/add-to-project@v1.0.2
+        with:
+          project-url: ${{ inputs.project_url }}
+          github-token: ${{ secrets.PROJECT_TOKEN }}
+
+      - name: Explain Project sync when PROJECT_TOKEN is not set
+        if: ${{ inputs.project_url != '' && secrets.PROJECT_TOKEN == '' }}
+        env:
+          PROJECT_URL: ${{ inputs.project_url }}
+        run: |
+          {
+            echo "### GitHub Project 收录提示"
+            echo ""
+            echo "未配置 \`PROJECT_TOKEN\` Secret，已跳过通过 Actions PAT 写入总看板。"
+            echo "推荐直接在 [总看板设置]($PROJECT_URL) 开启原生 **Workflows -> Auto-add to project**（零 PAT 自动收录）。"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,17 @@
+name: Issue Triage
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  triage:
+    uses: qiezixin-peng/automation-kit/.github/workflows/issue-triage.yml@main
+    with:
+      stage: maintenance # 开发中仓库改为 dev
+      project_url: https://github.com/users/qiezixin-peng/projects/1
+    secrets: inherit

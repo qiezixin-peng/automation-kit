@@ -1,0 +1,30 @@
+name: 日常维护与适配 (Maintenance)
+description: 依赖升级、外部平台改版适配、回归修复或文档完善
+title: "[维护] "
+labels: ["type:chore", "status:triage"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: 维护类型
+      options:
+        - 外部平台/接口适配
+        - 依赖安全与版本更新
+        - 回归测试修复
+        - 文档与工程规范
+    validations:
+      required: true
+  - type: textarea
+    id: detail
+    attributes:
+      label: 维护目标与背景
+      description: 描述需要调整的原因、影响范围和相关链接
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      description: 需要通过哪些测试或检查命令
+    validations:
+      required: true

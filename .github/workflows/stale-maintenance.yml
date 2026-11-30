@@ -1,0 +1,42 @@
+name: Stale Maintenance
+
+on:
+  workflow_call:
+    inputs:
+      days_before_stale:
+        description: "Days of inactivity before marking stale"
+        required: false
+        type: number
+        default: 45
+      days_before_close:
+        description: "Days after stale before closing"
+        required: false
+        type: number
+        default: 14
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark and close stale issues and PRs
+        uses: actions/stale@v9
+        with:
+          days-before-stale: ${{ inputs.days_before_stale }}
+          days-before-close: ${{ inputs.days_before_close }}
+          stale-issue-label: status:stale
+          stale-pr-label: status:stale
+          exempt-issue-labels: priority:p0,priority:p1,type:ops,ai:implement,status:blocked
+          exempt-pr-labels: priority:p0,priority:p1,status:blocked
+          stale-issue-message: |
+            此 Issue 已超过设定天数无新进展，暂标记为 `status:stale`。若仍需处理请回复或补充进展，否则将在倒计时结束后自动关闭。
+          close-issue-message: |
+            因长期无新进展，系统已自动关闭此 Issue；如后续仍需跟进，可随时重新打开。
+          stale-pr-message: |
+            此 PR 已超过设定天数无新更新，暂标记为 `status:stale`。请确认是否仍需合并或补充修改。
+          close-pr-message: |
+            因长期无新更新，系统已自动关闭此 PR。
+          operations-per-run: 60

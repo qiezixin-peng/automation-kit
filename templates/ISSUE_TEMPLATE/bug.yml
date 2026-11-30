@@ -1,0 +1,36 @@
+name: 缺陷报告 (Bug)
+description: 反馈异常、崩溃、接口报错或测试失败
+title: "[Bug] "
+labels: ["type:bug", "status:triage"]
+body:
+  - type: input
+    id: env
+    attributes:
+      label: 运行环境
+      description: 操作系统、运行方式或版本信息（例如 Windows 11 / Docker / Python 3.12 / Node 22）
+      placeholder: Windows 11 / main 分支
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 现象与复现步骤
+      description: 请描述具体操作步骤或触发场景
+      placeholder: |
+        1. 执行命令...
+        2. 出现异常...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 报错日志 / 诊断输出
+      description: 粘贴关键错误栈或 doctor / 测试输出（切勿包含 Cookie、Token 或密码）
+      render: text
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+      description: 说明正常情况下应该呈现什么结果
+    validations:
+      required: true
