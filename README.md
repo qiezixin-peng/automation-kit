@@ -36,10 +36,10 @@
 
 1. **同步标准标签**：
    ```powershell
-   .\scripts\sync-labels.ps1 -Repo qiezixin-peng/OmniSearch
-   .\scripts\sync-labels.ps1 -Repo qiezixin-peng/durable-pi
-   .\scripts\sync-labels.ps1 -Repo qiezixin-peng/ai-engineering-guard
-   .\scripts\sync-labels.ps1 -Repo qiezixin-peng/baidu-netdisk-agent-library
+   powershell -ExecutionPolicy Bypass -File .\scripts\sync-labels.ps1 -Repo qiezixin-peng/OmniSearch
+   powershell -ExecutionPolicy Bypass -File .\scripts\sync-labels.ps1 -Repo qiezixin-peng/durable-pi
+   powershell -ExecutionPolicy Bypass -File .\scripts\sync-labels.ps1 -Repo qiezixin-peng/ai-engineering-guard
+   powershell -ExecutionPolicy Bypass -File .\scripts\sync-labels.ps1 -Repo qiezixin-peng/baidu-netdisk-agent-library
    ```
 2. **关联总看板**：
    ```powershell

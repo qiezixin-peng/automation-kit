@@ -11,6 +11,26 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+function ConvertFrom-JsonArray {
+    param([Parameter(Mandatory = $true)][string]$JsonText)
+    $parsed = $JsonText | ConvertFrom-Json
+    $result = New-Object 'System.Collections.Generic.List[object]'
+    if ($null -eq $parsed) {
+        return $result
+    }
+    if ($parsed -is [System.Array]) {
+        foreach ($entry in $parsed) {
+            if ($null -ne $entry) {
+                $result.Add($entry)
+            }
+        }
+    }
+    else {
+        $result.Add($parsed)
+    }
+    return $result
+}
+
 $KitRoot = Split-Path -Parent $PSScriptRoot
 $DefaultLabelsPath = Join-Path $KitRoot "labels.json"
 
@@ -18,7 +38,7 @@ if (-not (Test-Path -LiteralPath $DefaultLabelsPath)) {
     throw "未找到标准标签文件: $DefaultLabelsPath"
 }
 
-$labels = @(Get-Content -LiteralPath $DefaultLabelsPath -Raw -Encoding UTF8 | ConvertFrom-Json)
+$labels = ConvertFrom-JsonArray -JsonText (Get-Content -LiteralPath $DefaultLabelsPath -Raw -Encoding UTF8)
 
 if (-not [string]::IsNullOrWhiteSpace($ExtraLabelsJson)) {
     if (Test-Path -LiteralPath $ExtraLabelsJson) {
@@ -27,8 +47,9 @@ if (-not [string]::IsNullOrWhiteSpace($ExtraLabelsJson)) {
     else {
         $extraRaw = $ExtraLabelsJson
     }
-    $extra = @($extraRaw | ConvertFrom-Json)
-    $labels += $extra
+    foreach ($entry in (ConvertFrom-JsonArray -JsonText $extraRaw)) {
+        $labels.Add($entry)
+    }
 }
 
 Write-Host "准备向仓库 [$Repo] 同步 $($labels.Count) 个标签..."
