@@ -1,0 +1,3 @@
+local-worker/repos.local.json
+local-worker/.state/
+local-worker/.worktrees/

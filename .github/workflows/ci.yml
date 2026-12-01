@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  worker-and-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run local-worker unit tests
+        run: node --test local-worker/tests/worker.test.mjs
+      - name: Validate labels.json and example config JSON
+        run: |
+          node -e "JSON.parse(require('node:fs').readFileSync('labels.json','utf8')); JSON.parse(require('node:fs').readFileSync('local-worker/repos.example.json','utf8')); console.log('JSON valid');"
+      - name: Parse PowerShell scripts syntax
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -Path scripts, local-worker -Filter *.ps1 -Recurse)
+          foreach ($f in $files) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              throw "Syntax error in $($f.FullName): $($errors | Out-String)"
+            }
+            Write-Host "OK: $($f.FullName)"
+          }

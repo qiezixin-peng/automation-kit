@@ -1,0 +1,40 @@
+{
+  "allowedActor": "YOUR_GITHUB_LOGIN",
+  "agyBin": "agy",
+  "aegBin": "PATH/TO/ai-engineering-guard/bin/aeg.js",
+  "defaultModel": null,
+  "defaultEffort": "high",
+  "planTimeoutSeconds": 600,
+  "implementTimeoutSeconds": 1800,
+  "fixTimeoutSeconds": 900,
+  "maxFixRounds": 2,
+  "repos": [
+    {
+      "repo": "YOUR_GITHUB_LOGIN/example-python-repo",
+      "localPath": "D:/path/to/example-python-repo",
+      "defaultBranch": "main",
+      "modes": ["plan", "implement"],
+      "bootstrap": "python-venv-overlay",
+      "enabled": true
+    },
+    {
+      "repo": "YOUR_GITHUB_LOGIN/example-node-repo",
+      "localPath": "D:/path/to/example-node-repo",
+      "defaultBranch": "main",
+      "modes": ["plan", "implement"],
+      "bootstrap": "node-junction",
+      "verifyCommands": [
+        { "bin": "npm.cmd", "args": ["test"], "display": "npm test" }
+      ],
+      "enabled": true
+    },
+    {
+      "repo": "YOUR_GITHUB_LOGIN/ops-hub",
+      "localPath": "D:/path/to/ops-hub",
+      "defaultBranch": "main",
+      "modes": ["plan"],
+      "bootstrap": "none",
+      "enabled": true
+    }
+  ]
+}
