@@ -9,6 +9,7 @@ import {
   buildRefinerBrief,
   buildSpecReviewerBrief,
   extractStructuredVerdict,
+  invokeAgyJsonVerdict,
   loadIdeasStore,
   resolveTargetRepo,
   upsertIdeaRecord,
@@ -95,6 +96,8 @@ test('refiner, spec reviewer, and code reviewer briefs include required framing 
   assert.match(refBrief, /<USER_RAW_IDEA>[\s\S]*加个版本号[\s\S]*<\/USER_RAW_IDEA>/);
   assert.match(refBrief, /<USER_CLARIFICATION>[\s\S]*仅输出到 JSON[\s\S]*<\/USER_CLARIFICATION>/);
   assert.match(refBrief, /记得补单测/);
+  assert.match(refBrief, /NON-INTERACTIVE SINGLE-SHOT TURN/);
+  assert.match(refBrief, /NEVER create `implementation_plan\.md`/);
 
   const specBrief = buildSpecReviewerBrief({
     repo: 'qiezixin-peng/fanqie-collector',
@@ -104,6 +107,8 @@ test('refiner, spec reviewer, and code reviewer briefs include required framing 
   });
   assert.match(specBrief, /feat\(doctor\): add version/);
   assert.match(specBrief, /"verdict": "APPROVE"/);
+  assert.match(specBrief, /NON-INTERACTIVE SINGLE-SHOT TURN/);
+  assert.match(specBrief, /NEVER create `implementation_plan\.md`/);
 
   const revBrief = buildCodeReviewerBrief({
     repo: 'qiezixin-peng/fanqie-collector',
@@ -117,6 +122,73 @@ test('refiner, spec reviewer, and code reviewer briefs include required framing 
   assert.match(revBrief, /D:\/state\/diff\.txt/);
   assert.match(revBrief, /src\/fanqie_collector\/doctor\.py/);
   assert.match(revBrief, /"verdict": "APPROVE"/);
+  assert.match(revBrief, /Independent verification already ran above/);
+  assert.match(revBrief, /NON-INTERACTIVE SINGLE-SHOT TURN/);
+  assert.match(revBrief, /NEVER create `implementation_plan\.md`/);
+});
+
+test('invokeAgyJsonVerdict returns direct JSON in 1 call and repairs plan-stalled replies via 1 implement resume', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-verdict-'));
+  try {
+    const dirs = { briefs: tmp };
+    let directCalls = [];
+    const direct = invokeAgyJsonVerdict({
+      config: { agyBin: 'agy' },
+      wtPath: tmp,
+      dirs,
+      briefFile: path.join(tmp, 'brief1.md'),
+      mode: 'plan',
+      roleTag: 'refiner',
+      ideaId: 'idea-1',
+      round: 1,
+      invokeAgyFn: (opts) => {
+        directCalls.push(opts);
+        return {
+          ok: true,
+          conversationId: 'conv-direct',
+          response: '```json\n{"decision":"READY","title":"t"}\n```',
+        };
+      },
+    });
+    assert.equal(directCalls.length, 1);
+    assert.equal(direct.verdict?.decision, 'READY');
+
+    const repairCalls = [];
+    const repaired = invokeAgyJsonVerdict({
+      config: { agyBin: 'agy' },
+      wtPath: tmp,
+      dirs,
+      briefFile: path.join(tmp, 'brief2.md'),
+      mode: 'plan',
+      roleTag: 'codereview',
+      ideaId: 'idea-2',
+      round: 1,
+      invokeAgyFn: (opts) => {
+        repairCalls.push(opts);
+        if (repairCalls.length === 1) {
+          return {
+            ok: true,
+            conversationId: 'conv-123',
+            response: 'Please confirm if you approve this plan...',
+          };
+        }
+        return {
+          ok: true,
+          conversationId: 'conv-123',
+          response: '```json\n{"verdict":"APPROVE","summary":"代码完整"}\n```',
+        };
+      },
+    });
+    assert.equal(repairCalls.length, 2);
+    assert.equal(repairCalls[0].mode, 'plan');
+    assert.equal(repairCalls[1].mode, 'implement');
+    assert.equal(repairCalls[1].resumeConversationId, 'conv-123');
+    assert.equal(fs.existsSync(repairCalls[1].briefFile), true);
+    assert.equal(repaired.verdict?.verdict, 'APPROVE');
+    assert.equal(repaired.verdict?.summary, '代码完整');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('upsertIdeaRecord and loadIdeasStore persist ideas newest-first', () => {

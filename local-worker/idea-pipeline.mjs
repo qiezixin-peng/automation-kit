@@ -194,7 +194,8 @@ export function buildRefinerBrief({
     `2. Turn the user's fuzzy idea into a minimal, crisp engineering spec in Chinese.`,
     `3. Make reasonable engineering defaults for minor details (naming, flag conventions, test layout matching existing repo style).`,
     `4. ONLY return \`"decision": "NEED_USER_INPUT"\` if there is a fundamental product tradeoff you genuinely cannot decide safely (list concise \`questions\`).`,
-    `5. End your response with a SINGLE valid JSON fenced block matching this exact schema:`,
+    `5. NON-INTERACTIVE SINGLE-SHOT TURN: DO NOT modify repository files, NEVER create \`implementation_plan.md\`, and NEVER pause asking for approval.`,
+    `6. End your response with a SINGLE valid JSON fenced block matching this exact schema:`,
     ``,
     '```json',
     JSON.stringify(
@@ -244,7 +245,8 @@ export function buildSpecReviewerBrief({ repo, rawIdea, clarification = '', spec
     `1. Inspect \`AGENTS.md\`, \`.engineering-guard/modules.yaml\` / \`config.yaml\`, and target files in \`${safePath}\`.`,
     `2. Verify the spec genuinely solves the user's intent without breaking existing contracts, CLI schemas, file-size limits, or module dependencies.`,
     `3. Avoid nitpicking: if the spec is clear, safe, and scoped cleanly, return \`APPROVE\`. Only return \`REVISE\` for concrete technical flaws, or \`NEED_USER_INPUT\` if only the human can resolve a requirement ambiguity.`,
-    `4. End with a SINGLE JSON fenced block:`,
+    `4. NON-INTERACTIVE SINGLE-SHOT TURN: DO NOT modify repository files, NEVER create \`implementation_plan.md\`, and NEVER pause asking for approval.`,
+    `5. End with a SINGLE JSON fenced block:`,
     ``,
     '```json',
     JSON.stringify(
@@ -352,10 +354,12 @@ export function buildCodeReviewerBrief({
     `Read the full diff file at \`${safeDiff}\` carefully (and inspect surrounding context files in \`${safePath}\` if needed).`,
     ``,
     `## Review Rules`,
-    `1. Check correctness, edge cases, adherence to spec acceptance criteria, test quality, and security hygiene.`,
-    `2. Be pragmatic: do NOT fail review over minor stylistic preferences if all requirements & tests are solid.`,
-    `3. Return \`REQUEST_CHANGES\` ONLY for concrete bugs, missed acceptance criteria, or missing/weak tests.`,
-    `4. End with a SINGLE fenced JSON block:`,
+    `1. Independent verification already ran above; do NOT plan, re-run full test suites, or wait for test-suite approval.`,
+    `2. Check correctness, edge cases, adherence to spec acceptance criteria, test quality, and security hygiene.`,
+    `3. Be pragmatic: do NOT fail review over minor stylistic preferences if all requirements & tests are solid.`,
+    `4. Return \`REQUEST_CHANGES\` ONLY for concrete bugs, missed acceptance criteria, or missing/weak tests.`,
+    `5. NON-INTERACTIVE SINGLE-SHOT TURN: DO NOT modify any repository files, NEVER create \`implementation_plan.md\`, and NEVER pause asking for user confirmation.`,
+    `6. End with a SINGLE fenced JSON block:`,
     ``,
     '```json',
     JSON.stringify(
@@ -373,6 +377,7 @@ export function buildCodeReviewerBrief({
 }
 
 function writeWorktreeDiffSnapshot(wtPath, changedFiles, snapshotPath) {
+  runCommand('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
   const trackedDiff = runCommand('git', ['-C', wtPath, 'diff', 'HEAD'], { allowFailure: true }).stdout || '';
   const statusOut = runCommand('git', ['-C', wtPath, 'status', '--short'], { allowFailure: true }).stdout || '';
   const untrackedRes = runCommand('git', ['-C', wtPath, 'ls-files', '--others', '--exclude-standard'], {
@@ -409,6 +414,69 @@ function writeWorktreeDiffSnapshot(wtPath, changedFiles, snapshotPath) {
   fs.mkdirSync(path.dirname(snapshotPath), { recursive: true });
   fs.writeFileSync(snapshotPath, content, 'utf8');
   return changedFiles.length;
+}
+
+/**
+ * Invoke Antigravity and guarantee a structured JSON verdict, executing at most
+ * one non-interactive `--resume` JSON-repair turn if the first reply omitted JSON.
+ */
+export function invokeAgyJsonVerdict({
+  config,
+  wtPath,
+  dirs,
+  briefFile,
+  mode = 'implement',
+  roleTag = 'agent',
+  ideaId = 'idea',
+  round = 1,
+  model,
+  effort,
+  timeoutSeconds,
+  invokeAgyFn = invokeAgy,
+}) {
+  const firstRes = invokeAgyFn({
+    agyBin: config?.agyBin,
+    wtPath,
+    briefDir: dirs.briefs,
+    briefFile,
+    mode,
+    model,
+    effort,
+    timeoutSeconds,
+  });
+
+  const firstVerdict = firstRes.ok ? extractStructuredVerdict(firstRes.response) : null;
+  if (firstVerdict || !firstRes.ok || !firstRes.conversationId) {
+    return { res: firstRes, verdict: firstVerdict };
+  }
+
+  fs.mkdirSync(dirs.briefs, { recursive: true });
+  const repairBriefFile = path.join(dirs.briefs, `idea-${ideaId}-${roleTag}-${round}-json-repair.md`);
+  const repairBrief = [
+    `# NON-INTERACTIVE JSON OUTPUT REQUIRED`,
+    ``,
+    `Your previous reply did not end with a valid fenced \`\`\`json\`\`\` verdict block.`,
+    `NON-INTERACTIVE SINGLE-SHOT TURN:`,
+    `- Do NOT create \`implementation_plan.md\` or ask for user/plan approval.`,
+    `- Do NOT edit any repository files or run additional commands.`,
+    `- Output ONLY the single fenced \`\`\`json\`\`\` verdict block matching the schema requested earlier, and nothing else.`,
+  ].join('\n');
+  fs.writeFileSync(repairBriefFile, repairBrief, 'utf8');
+
+  const repairRes = invokeAgyFn({
+    agyBin: config?.agyBin,
+    wtPath,
+    briefDir: dirs.briefs,
+    briefFile: repairBriefFile,
+    mode: 'implement',
+    resumeConversationId: firstRes.conversationId,
+    model,
+    effort,
+    timeoutSeconds: Math.min(timeoutSeconds || 600, 180),
+  });
+
+  const repairVerdict = repairRes.ok ? extractStructuredVerdict(repairRes.response) : null;
+  return { res: repairRes, verdict: repairVerdict };
 }
 
 function pushTimeline(ideaStorePath, ideaRecord, role, status, summary, rounds = 1) {
@@ -494,18 +562,19 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
       fs.mkdirSync(dirs.briefs, { recursive: true });
       fs.writeFileSync(briefFile, refinerBrief, 'utf8');
 
-      const refRes = invokeAgy({
-        agyBin: config.agyBin,
+      const { res: refRes, verdict: refVerdict } = invokeAgyJsonVerdict({
+        config,
         wtPath,
-        briefDir: dirs.briefs,
+        dirs,
         briefFile,
         mode: 'plan',
+        roleTag: 'refiner',
+        ideaId: ideaRecord.id,
+        round,
         model,
         effort,
         timeoutSeconds: config.planTimeoutSeconds || 600,
       });
-
-      const refVerdict = refRes.ok ? extractStructuredVerdict(refRes.response) : null;
       if (!refVerdict) {
         blockIdea({
           config,
@@ -553,18 +622,21 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
       const revBriefFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-spec-review-${round}.md`);
       fs.writeFileSync(revBriefFile, reviewerBrief, 'utf8');
 
-      const revRes = invokeAgy({
-        agyBin: config.agyBin,
+      const { res: revRes, verdict: parsedSpecReview } = invokeAgyJsonVerdict({
+        config,
         wtPath,
-        briefDir: dirs.briefs,
+        dirs,
         briefFile: revBriefFile,
         mode: 'plan',
+        roleTag: 'spec-review',
+        ideaId: ideaRecord.id,
+        round,
         model,
         effort,
         timeoutSeconds: config.planTimeoutSeconds || 600,
       });
 
-      specReview = revRes.ok ? extractStructuredVerdict(revRes.response) : null;
+      specReview = parsedSpecReview;
       if (!specReview) {
         blockIdea({
           config,
@@ -784,6 +856,7 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
     let reviewVerdict = null;
     for (let reviewRound = 1; reviewRound <= maxReviewRounds; reviewRound += 1) {
       cleanupBootstrapArtifacts(wtPath, { createdJunctions: [], createdVenvDir: null });
+      runCommand('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
       const changedFiles = getChangedFiles(wtPath);
       if (changedFiles.length === 0) {
         blockIdea({
@@ -831,18 +904,46 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
       const revBriefFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-codereview-${reviewRound}.md`);
       fs.writeFileSync(revBriefFile, revBrief, 'utf8');
 
-      const revRes = invokeAgy({
-        agyBin: config.agyBin,
+      const trackedDiffBeforeReview =
+        runCommand('git', ['-C', wtPath, 'diff', 'HEAD'], { allowFailure: true }).stdout || '';
+
+      const { res: revRes, verdict: parsedReviewVerdict } = invokeAgyJsonVerdict({
+        config,
         wtPath,
-        briefDir: dirs.briefs,
+        dirs,
         briefFile: revBriefFile,
-        mode: 'plan',
+        mode: 'implement',
+        roleTag: 'codereview',
+        ideaId: ideaRecord.id,
+        round: reviewRound,
         model,
         effort,
         timeoutSeconds: config.planTimeoutSeconds || 600,
       });
 
-      reviewVerdict = revRes.ok ? extractStructuredVerdict(revRes.response) : null;
+      cleanupBootstrapArtifacts(wtPath, { createdJunctions: [], createdVenvDir: null });
+      runCommand('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
+      const changedAfterReview = getChangedFiles(wtPath);
+      const unauthorizedReviewEdits = changedAfterReview.filter((f) => !changedFiles.includes(f));
+      const trackedDiffAfterReview =
+        runCommand('git', ['-C', wtPath, 'diff', 'HEAD'], { allowFailure: true }).stdout || '';
+      if (unauthorizedReviewEdits.length > 0 || trackedDiffAfterReview !== trackedDiffBeforeReview) {
+        blockIdea({
+          config,
+          repoCfg,
+          dirs,
+          ideaStorePath,
+          ideaRecord,
+          role: 'AI 4 · 独立审查官',
+          reason:
+            unauthorizedReviewEdits.length > 0
+              ? `独立审查阶段意外修改了仓库文件: ${unauthorizedReviewEdits.join(', ')}`
+              : '独立审查阶段意外修改了待审代码 diff',
+        });
+        return { ok: false };
+      }
+
+      reviewVerdict = parsedReviewVerdict;
       if (!reviewVerdict) {
         blockIdea({
           config,
@@ -944,6 +1045,7 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
     }
 
     cleanupBootstrapArtifacts(wtPath, bootstrapState);
+    runCommand('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
     const finalChanged = getChangedFiles(wtPath);
     const sensitiveFinal = finalChanged.filter(isSensitivePath);
     if (finalChanged.length === 0 || sensitiveFinal.length > 0) {
@@ -1234,10 +1336,12 @@ if (isEntryPoint) {
       const replyText = opts.replyFile ? fs.readFileSync(opts.replyFile, 'utf8').trim() : (opts.reply || '').trim();
       if (replyText) {
         ideaRecord.clarification = [ideaRecord.clarification, replyText].filter(Boolean).join('\n\n');
-        ideaRecord.blockedReason = null;
-        ideaRecord.questionsForUser = [];
+        ideaRecord.stage = 'queued';
+      } else if (ideaRecord.stage === 'blocked') {
         ideaRecord.stage = 'queued';
       }
+      ideaRecord.blockedReason = null;
+      ideaRecord.questionsForUser = [];
     } else {
       const rawIdea = (opts.ideaFile ? fs.readFileSync(opts.ideaFile, 'utf8') : opts.idea || '').trim();
       const target = resolveTargetRepo(rawIdea, opts.repo, config);
