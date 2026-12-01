@@ -10,6 +10,7 @@ import {
   loadProjectMetadata,
   syncItemToProject,
 } from './project-sync.mjs';
+import { notifyIfBlocked } from './notifier.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -895,6 +896,33 @@ function trySyncProjectStatus(config, repoCfg, nodeId, statusName, labels = []) 
   }
 }
 
+function formatMentionPrefix(config) {
+  if (config?.notifications?.enabled === false || config?.notifications?.githubMention === false) {
+    return '';
+  }
+  const actor = config?.allowedActor || 'qiezixin-peng';
+  return `@${actor} `;
+}
+
+function handleBlockedTransition({ config, repoCfg, dirs, issue, existingLabels, reason, bodyText }) {
+  const repo = repoCfg.repo;
+  editIssueLabels(repo, issue.number, {
+    remove: ['status:in-progress'],
+    add: ['status:blocked'],
+    existingLabels: ['status:in-progress'],
+  });
+  trySyncProjectStatus(config, repoCfg, issue.node_id, 'Blocked', existingLabels);
+  postIssueComment(repo, issue.number, dirs.tmp, `${formatMentionPrefix(config)}${bodyText}`);
+  notifyIfBlocked(config, dirs.state, {
+    eventType: 'blocked',
+    repo,
+    issueNumber: issue.number,
+    title: issue.title,
+    reason,
+    url: issue.html_url,
+  });
+}
+
 function handlePlanIssue(config, opts, item, dirs) {
   const { repoCfg, issue } = item;
   const repo = repoCfg.repo;
@@ -941,24 +969,21 @@ function handlePlanIssue(config, opts, item, dirs) {
     });
 
     if (!agyRes.ok || !agyRes.response.trim()) {
-      editIssueLabels(repo, issue.number, {
-        remove: ['status:in-progress'],
-        add: ['status:blocked'],
-        existingLabels: ['status:in-progress'],
-      });
-      trySyncProjectStatus(config, repoCfg, issue.node_id, 'Blocked', existingLabels);
       const errDetail = agyRes.error || agyRes.stderr;
-      postIssueComment(
-        repo,
-        issue.number,
-        dirs.tmp,
-        [
+      handleBlockedTransition({
+        config,
+        repoCfg,
+        dirs,
+        issue,
+        existingLabels,
+        reason: errDetail || `ai:plan 状态异常 (${agyRes.status})`,
+        bodyText: [
           `⚠️ 本机 Antigravity (` + '`ai:plan`' + `) 分析未成功完成，已标记 \`status:blocked\`。`,
           ``,
           `- 状态：\`${agyRes.status}\` (exit=${agyRes.rawExitCode})`,
           errDetail ? `- 错误信息：\`${errDetail.slice(0, 400)}\`` : '',
         ].filter(Boolean).join('\n'),
-      );
+      });
       return { repo, issue: issue.number, action: 'plan', status: 'failed', agyStatus: agyRes.status };
     }
 
@@ -989,18 +1014,15 @@ function handlePlanIssue(config, opts, item, dirs) {
       durationSeconds: agyRes.durationSeconds,
     };
   } catch (err) {
-    editIssueLabels(repo, issue.number, {
-      remove: ['status:in-progress'],
-      add: ['status:blocked'],
-      existingLabels: ['status:in-progress'],
+    handleBlockedTransition({
+      config,
+      repoCfg,
+      dirs,
+      issue,
+      existingLabels,
+      reason: String(err.message || err).slice(0, 200),
+      bodyText: `⚠️ 本机 Antigravity (\`ai:plan\`) 执行异常，已标记 \`status:blocked\`：\n\n\`\`\`text\n${String(err.message || err).slice(0, 1500)}\n\`\`\``,
     });
-    trySyncProjectStatus(config, repoCfg, issue.node_id, 'Blocked', existingLabels);
-    postIssueComment(
-      repo,
-      issue.number,
-      dirs.tmp,
-      `⚠️ 本机 Antigravity (\`ai:plan\`) 执行异常，已标记 \`status:blocked\`：\n\n\`\`\`text\n${String(err.message || err).slice(0, 1500)}\n\`\`\``,
-    );
     return { repo, issue: issue.number, action: 'plan', status: 'error', error: err.message };
   } finally {
     if (wtPath) {
@@ -1105,18 +1127,15 @@ function handleImplementIssue(config, opts, item, dirs) {
     }
 
     if (blockReason) {
-      editIssueLabels(repo, issue.number, {
-        remove: ['status:in-progress'],
-        add: ['status:blocked'],
-        existingLabels: ['status:in-progress'],
+      handleBlockedTransition({
+        config,
+        repoCfg,
+        dirs,
+        issue,
+        existingLabels,
+        reason: `ai:implement 受阻 (${verifyRes.kind || 'check'})`,
+        bodyText: `⚠️ 本机 Antigravity (\`ai:implement\`) 已中止自动提交，已标记 \`status:blocked\`。\n\n${blockReason}`,
       });
-      trySyncProjectStatus(config, repoCfg, issue.node_id, 'Blocked', existingLabels);
-      postIssueComment(
-        repo,
-        issue.number,
-        dirs.tmp,
-        `⚠️ 本机 Antigravity (\`ai:implement\`) 已中止自动提交，已标记 \`status:blocked\`。\n\n${blockReason}`,
-      );
       return { repo, issue: issue.number, action: 'implement', status: 'blocked', rounds: round };
     }
 
@@ -1187,18 +1206,29 @@ function handleImplementIssue(config, opts, item, dirs) {
         // Ignore non-fatal PR node_id lookup failure.
       }
     }
+    const commentPrefix = isDraft ? formatMentionPrefix(config) : '';
     postIssueComment(
       repo,
       issue.number,
       dirs.tmp,
       [
-        `✅ 本机 Antigravity 已在独立 worktree 完成实现并通过独立验证${isDraft ? '（AEG 要求人工审批，已设为 Draft PR）' : ''}。`,
+        `${commentPrefix}✅ 本机 Antigravity 已在独立 worktree 完成实现并通过独立验证${isDraft ? '（AEG 要求人工审批，已设为 Draft PR）' : ''}。`,
         ``,
         `- **PR 链接**：${prUrl}`,
         `- **分支**：\`${branchName}\` → \`${defaultBranch}\``,
         `- **验证结果**：${verifyRes.summaryText}`,
       ].join('\n'),
     );
+    if (isDraft) {
+      notifyIfBlocked(config, dirs.state, {
+        eventType: 'require_approval',
+        repo,
+        issueNumber: issue.number,
+        title: issue.title,
+        reason: 'AEG 判定 require_approval（已建 Draft PR 待人工决策）',
+        url: prUrl || issue.html_url,
+      });
+    }
 
     return {
       repo,
@@ -1211,18 +1241,15 @@ function handleImplementIssue(config, opts, item, dirs) {
       rounds: round,
     };
   } catch (err) {
-    editIssueLabels(repo, issue.number, {
-      remove: ['status:in-progress'],
-      add: ['status:blocked'],
-      existingLabels: ['status:in-progress'],
+    handleBlockedTransition({
+      config,
+      repoCfg,
+      dirs,
+      issue,
+      existingLabels,
+      reason: String(err.message || err).slice(0, 200),
+      bodyText: `⚠️ 本机 Antigravity (\`ai:implement\`) 执行异常，已标记 \`status:blocked\`：\n\n\`\`\`text\n${String(err.message || err).slice(0, 1500)}\n\`\`\``,
     });
-    trySyncProjectStatus(config, repoCfg, issue.node_id, 'Blocked', existingLabels);
-    postIssueComment(
-      repo,
-      issue.number,
-      dirs.tmp,
-      `⚠️ 本机 Antigravity (\`ai:implement\`) 执行异常，已标记 \`status:blocked\`：\n\n\`\`\`text\n${String(err.message || err).slice(0, 1500)}\n\`\`\``,
-    );
     return { repo, issue: issue.number, action: 'implement', status: 'error', error: err.message };
   } finally {
     if (wtPath) {

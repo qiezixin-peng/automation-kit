@@ -421,6 +421,7 @@ export function createDashboardServer({
       const result = {
         generatedAt: new Date().toISOString(),
         projectUrl: `https://github.com/users/${projectOwner}/projects/${projectNumber}`,
+        notificationPolicy: config.notifications?.policy || 'blocked-only',
         scheduler,
         workerLock: readWorkerLockStatus(lockPath),
         recentRuns: parseRecentLogs(logsDir, 30),

@@ -18,6 +18,11 @@ on:
         required: false
         type: string
         default: ""
+      post_welcome_comment:
+        description: "Post routine welcome comment on newly opened issues (disabled by default for quiet mode)"
+        required: false
+        type: boolean
+        default: false
     secrets:
       PROJECT_TOKEN:
         description: "Optional PAT with project write scope for cross-repo Project v2 sync"
@@ -40,6 +45,7 @@ jobs:
           STAGE: ${{ inputs.stage }}
           WELCOME_HINT: ${{ inputs.welcome_hint }}
           PROJECT_URL: ${{ inputs.project_url }}
+          POST_WELCOME_COMMENT: ${{ inputs.post_welcome_comment }}
         with:
           script: |
             const { owner, repo } = context.repo;
@@ -73,6 +79,10 @@ jobs:
 
             if (labelNames.has('type:ops')) {
               core.info('Issue has type:ops label; skipping triage welcome comment.');
+              return;
+            }
+            if (process.env.POST_WELCOME_COMMENT !== 'true') {
+              core.info('Welcome comment disabled by quiet notification policy; skipping.');
               return;
             }
 

@@ -13,6 +13,12 @@
     "owner": "YOUR_GITHUB_LOGIN",
     "number": 1
   },
+  "notifications": {
+    "policy": "blocked-only",
+    "enabled": true,
+    "windowsToast": true,
+    "githubMention": true
+  },
   "repos": [
     {
       "repo": "YOUR_GITHUB_LOGIN/example-python-repo",

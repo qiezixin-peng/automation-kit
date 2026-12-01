@@ -10,6 +10,9 @@
 4. **独立 Worktree + 质量门禁**：不碰你本地正在开发的目录；每次新建 `ai/issue-<N>` 分支 worktree；代码需通过 `aeg check --format agent-summary`（或仓库自定义 `verifyCommands`），失败最多自动 resume 修复 2 轮，仍失败或命中敏感文件时标记 `status:blocked` 并中止提交。
 5. **保留人工合并阀**：永远只推送分支并开 PR（AEG 判定 `require_approval` 时自动创建 Draft PR），绝不自动 merge `main`。
 
+6. **静默通知策略（`blocked-only`）**：日常新建 Issue（默认不再发欢迎刷屏评论）、正常出方案、正常开 PR 与零空转扫单均静默推进；**仅当发生 `status:blocked` 或 AEG 判定 `require_approval` 需要人工决策/输入时**，才在 GitHub `@qiezixin-peng` 并弹出本机 Windows 桌面通知（同一原因 24 小时去重不重复打扰）。
+   * 若希望 GitHub App / 邮件同样完全静音、只在被 `@` 时通知，可在各仓库右上角 **Watch -> Participating and @mentions**。
+
 ## 本机 Web 总控台 + 云端 GitHub 总看板
 
 1. **云端总看板（手机/电脑随时看）**：[个人研发与运维总控台](https://github.com/users/qiezixin-peng/projects/1)
