@@ -14,6 +14,11 @@ const PRIORITY_RANK = new Map([
 ]);
 
 const SENSITIVE_NAME_RE = /(^|\/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]+)?|credentials[^/]*|[^/]*\.(?:pem|key|p12|pfx|jks|keystore))$/i;
+const TRANSIENT_TRANSPORT_RE = /\b(?:EOF|ECONNRESET|ETIMEDOUT|502|503)\b|connection reset|TLS handshake|deadline exceeded|temporary failure|socket hang up/i;
+
+function sleepSyncMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
 
 /**
  * Parse CLI arguments into an explicit worker options object.
@@ -91,33 +96,43 @@ export function runCommand(bin, args = [], options = {}) {
 
   const isWin = process.platform === 'win32';
   const lowerBin = String(bin).toLowerCase();
+  const baseBin = path.basename(lowerBin);
   const useCmdShim = isWin && (lowerBin.endsWith('.cmd') || lowerBin.endsWith('.bat'));
   const execBin = useCmdShim ? (process.env.ComSpec || 'cmd.exe') : bin;
   const execArgs = useCmdShim ? ['/d', '/c', bin, ...args] : args;
+  const maxRetries = options.transientRetries ?? (baseBin === 'gh' || baseBin === 'gh.exe' ? 2 : 0);
 
-  const res = spawnSync(execBin, execArgs, {
-    cwd,
-    env,
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    windowsHide: true,
-    maxBuffer: 25 * 1024 * 1024,
-  });
+  let result = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const res = spawnSync(execBin, execArgs, {
+      cwd,
+      env,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      windowsHide: true,
+      maxBuffer: 25 * 1024 * 1024,
+    });
 
-  const timedOut = Boolean(res.error && res.error.code === 'ETIMEDOUT');
-  const exitCode = res.status === null ? (timedOut ? 124 : 1) : res.status;
-  const result = {
-    ok: !res.error && exitCode === 0,
-    exitCode,
-    timedOut,
-    stdout: res.stdout || '',
-    stderr: res.stderr || '',
-    error: res.error ? res.error.message : null,
-  };
+    const timedOut = Boolean(res.error && res.error.code === 'ETIMEDOUT');
+    const exitCode = res.status === null ? (timedOut ? 124 : 1) : res.status;
+    result = {
+      ok: !res.error && exitCode === 0,
+      exitCode,
+      timedOut,
+      stdout: res.stdout || '',
+      stderr: res.stderr || '',
+      error: res.error ? res.error.message : null,
+    };
+
+    if (result.ok || result.timedOut || attempt === maxRetries || !TRANSIENT_TRANSPORT_RE.test(result.stderr)) {
+      break;
+    }
+    sleepSyncMs(2000 * (attempt + 1));
+  }
 
   if (!allowFailure && !result.ok) {
     const detail = [result.error, result.stderr.trim(), result.stdout.trim()].filter(Boolean).join('\n');
-    throw new Error(`Command failed (${bin} ${args.join(' ')}): exit=${exitCode}\n${detail.slice(0, 2000)}`);
+    throw new Error(`Command failed (${bin} ${args.join(' ')}): exit=${result.exitCode}\n${detail.slice(0, 2000)}`);
   }
   return result;
 }
@@ -363,8 +378,6 @@ export function parseAgyJsonOutput(stdout) {
   };
 }
 
-const TRANSIENT_AGY_ERROR_RE = /\b(?:EOF|ECONNRESET|ETIMEDOUT|502|503)\b|connection reset|TLS handshake|deadline exceeded|temporary failure|socket hang up/i;
-
 /**
  * Return true when an `agy` failure occurred before executing a model turn due to transient transport issues.
  */
@@ -372,7 +385,7 @@ export function isTransientAgyError(parsed, stderr = '') {
   if (!parsed || parsed.ok) return false;
   if (parsed.numTurns > 0) return false;
   const text = [parsed.error || '', stderr || ''].join(' ');
-  return TRANSIENT_AGY_ERROR_RE.test(text);
+  return TRANSIENT_TRANSPORT_RE.test(text);
 }
 
 /**
@@ -731,10 +744,6 @@ function teardownWorktree(repoCfg, wtPath, bootstrapState) {
   }
 }
 
-function sleepSyncMs(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 function invokeAgy({
   agyBin,
   wtPath,
@@ -751,10 +760,7 @@ function invokeAgy({
   if (resumeConversationId) {
     args.push('--resume', resumeConversationId);
   }
-  args.push('--mode', mode === 'plan' ? 'plan' : 'auto');
-  if (mode === 'implement') {
-    args.push('--dangerously-skip-permissions');
-  }
+  args.push('--mode', mode === 'plan' ? 'plan' : 'auto', '--dangerously-skip-permissions');
   if (model) {
     args.push('--model', model);
   }
