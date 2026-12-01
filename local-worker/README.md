@@ -10,6 +10,21 @@
 4. **独立 Worktree + 质量门禁**：不碰你本地正在开发的目录；每次新建 `ai/issue-<N>` 分支 worktree；代码需通过 `aeg check --format agent-summary`（或仓库自定义 `verifyCommands`），失败最多自动 resume 修复 2 轮，仍失败或命中敏感文件时标记 `status:blocked` 并中止提交。
 5. **保留人工合并阀**：永远只推送分支并开 PR（AEG 判定 `require_approval` 时自动创建 Draft PR），绝不自动 merge `main`。
 
+## 本机 Web 总控台 + 云端 GitHub 总看板
+
+1. **云端总看板（手机/电脑随时看）**：[个人研发与运维总控台](https://github.com/users/qiezixin-peng/projects/1)
+   - 本机 Worker 在认领、提 PR、受阻或恢复待审时会自动同步卡片列（`Todo` / `In Progress` / `Waiting Review` / `Blocked` / `Done`）及 `阶段`、`优先级`。
+   - 也可随时手动全量同步并校准看板列与视图：
+     ```powershell
+     node .\local-worker\project-sync.mjs --setup-board --sync-all
+     ```
+2. **本机 Web 总控台（电脑端实时监控与一键派单）**：
+   - 双击根目录 [打开研发运维总控看板.cmd](../打开研发运维总控看板.cmd)（默认监听 `http://127.0.0.1:4789`），或执行：
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -File .\local-worker\start-dashboard.ps1 -Background -OpenBrowser
+     ```
+   - 常用管理：`start-dashboard.ps1 -Status` 查看运行态，`start-dashboard.ps1 -Stop` 停止后台进程。
+
 ## 快速使用
 
 ### 1. 检查队列但不触发模型（Dry Run）

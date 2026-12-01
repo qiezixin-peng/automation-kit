@@ -10,7 +10,7 @@
 - [.github/workflows/ops-alert-upsert.yml](.github/workflows/ops-alert-upsert.yml)：Reusable Workflow — 定时巡检失败自动去重开告警单、恢复正常自动回评关单
 - [.github/workflows/stale-maintenance.yml](.github/workflows/stale-maintenance.yml)：Reusable Workflow — 长期未活跃 Issue/PR 自动提醒与清理（高优先级与运维单豁免）
 - [templates/](templates/)：标准 Issue 表单、PR 模板与薄调用 workflow 示例
-- [local-worker/](local-worker/)：本机零空转 Antigravity Issue 调度器（基于官方 `agy` + `gh` CLI + 独立 worktree + `aeg` 质量门禁，支持连续队列开发与 Windows 定时任务）
+- [local-worker/](local-worker/)：本机零空转 Antigravity Issue 调度器、GitHub Project #1 自动同步与本机 Web 总控台（[打开研发运维总控看板.cmd](打开研发运维总控看板.cmd)）
 
 ## 标签契约
 

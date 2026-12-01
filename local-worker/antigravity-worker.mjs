@@ -4,6 +4,13 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+import {
+  deriveProjectPriority,
+  deriveProjectStage,
+  loadProjectMetadata,
+  syncItemToProject,
+} from './project-sync.mjs';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -90,6 +97,7 @@ export function runCommand(bin, args = [], options = {}) {
   const {
     cwd = process.cwd(),
     env = process.env,
+    input = undefined,
     timeoutMs = 120000,
     allowFailure = false,
   } = options;
@@ -107,6 +115,7 @@ export function runCommand(bin, args = [], options = {}) {
     const res = spawnSync(execBin, execArgs, {
       cwd,
       env,
+      input,
       encoding: 'utf8',
       timeout: timeoutMs,
       windowsHide: true,
@@ -866,6 +875,26 @@ function getChangedFiles(wtPath) {
   return files;
 }
 
+function trySyncProjectStatus(config, repoCfg, nodeId, statusName, labels = []) {
+  if (!config?.project?.enabled || repoCfg?.projectSync === false || !nodeId) {
+    return;
+  }
+  try {
+    const owner = config.project.owner || config.allowedActor || 'qiezixin-peng';
+    const number = Number(config.project.number ?? 1);
+    const projectMeta = loadProjectMetadata(owner, number);
+    syncItemToProject({
+      projectMeta,
+      contentNodeId: nodeId,
+      statusName,
+      stageName: deriveProjectStage(repoCfg),
+      priorityName: deriveProjectPriority(labels),
+    });
+  } catch (err) {
+    console.warn(`[project-sync warning] ${err?.message || err}`);
+  }
+}
+
 function handlePlanIssue(config, opts, item, dirs) {
   const { repoCfg, issue } = item;
   const repo = repoCfg.repo;
@@ -876,6 +905,7 @@ function handlePlanIssue(config, opts, item, dirs) {
     add: ['status:in-progress'],
     existingLabels,
   });
+  trySyncProjectStatus(config, repoCfg, issue.node_id, 'In Progress', existingLabels);
 
   let wtPath = null;
   const bootstrapState = { createdJunctions: [], createdVenvDir: null };
@@ -916,6 +946,7 @@ function handlePlanIssue(config, opts, item, dirs) {
         add: ['status:blocked'],
         existingLabels: ['status:in-progress'],
       });
+      trySyncProjectStatus(config, repoCfg, issue.node_id, 'Blocked', existingLabels);
       const errDetail = agyRes.error || agyRes.stderr;
       postIssueComment(
         repo,
@@ -948,6 +979,7 @@ function handlePlanIssue(config, opts, item, dirs) {
       add: ['status:triage'],
       existingLabels: ['status:in-progress'],
     });
+    trySyncProjectStatus(config, repoCfg, issue.node_id, 'Todo', existingLabels);
     return {
       repo,
       issue: issue.number,
@@ -962,6 +994,7 @@ function handlePlanIssue(config, opts, item, dirs) {
       add: ['status:blocked'],
       existingLabels: ['status:in-progress'],
     });
+    trySyncProjectStatus(config, repoCfg, issue.node_id, 'Blocked', existingLabels);
     postIssueComment(
       repo,
       issue.number,
@@ -986,6 +1019,7 @@ function handleImplementIssue(config, opts, item, dirs) {
     add: ['status:in-progress'],
     existingLabels,
   });
+  trySyncProjectStatus(config, repoCfg, issue.node_id, 'In Progress', existingLabels);
 
   let wtPath = null;
   let bootstrapState = { createdJunctions: [], createdVenvDir: null };
@@ -1076,6 +1110,7 @@ function handleImplementIssue(config, opts, item, dirs) {
         add: ['status:blocked'],
         existingLabels: ['status:in-progress'],
       });
+      trySyncProjectStatus(config, repoCfg, issue.node_id, 'Blocked', existingLabels);
       postIssueComment(
         repo,
         issue.number,
@@ -1141,6 +1176,17 @@ function handleImplementIssue(config, opts, item, dirs) {
       add: ['status:waiting-review'],
       existingLabels: ['status:in-progress'],
     });
+    trySyncProjectStatus(config, repoCfg, issue.node_id, 'Waiting Review', existingLabels);
+    if (prUrl) {
+      try {
+        const prMeta = ghJson(['pr', 'view', prUrl, '--json', 'id']);
+        if (prMeta?.id) {
+          trySyncProjectStatus(config, repoCfg, prMeta.id, 'Waiting Review', existingLabels);
+        }
+      } catch {
+        // Ignore non-fatal PR node_id lookup failure.
+      }
+    }
     postIssueComment(
       repo,
       issue.number,
@@ -1170,6 +1216,7 @@ function handleImplementIssue(config, opts, item, dirs) {
       add: ['status:blocked'],
       existingLabels: ['status:in-progress'],
     });
+    trySyncProjectStatus(config, repoCfg, issue.node_id, 'Blocked', existingLabels);
     postIssueComment(
       repo,
       issue.number,

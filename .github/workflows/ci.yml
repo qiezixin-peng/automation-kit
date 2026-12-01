@@ -15,7 +15,7 @@ jobs:
         with:
           node-version: "22"
       - name: Run local-worker unit tests
-        run: node --test local-worker/tests/worker.test.mjs
+        run: node --test local-worker/tests/*.test.mjs
       - name: Validate labels.json and example config JSON
         run: |
           node -e "JSON.parse(require('node:fs').readFileSync('labels.json','utf8')); JSON.parse(require('node:fs').readFileSync('local-worker/repos.example.json','utf8')); console.log('JSON valid');"

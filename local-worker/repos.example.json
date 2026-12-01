@@ -8,11 +8,17 @@
   "implementTimeoutSeconds": 1800,
   "fixTimeoutSeconds": 900,
   "maxFixRounds": 2,
+  "project": {
+    "enabled": true,
+    "owner": "YOUR_GITHUB_LOGIN",
+    "number": 1
+  },
   "repos": [
     {
       "repo": "YOUR_GITHUB_LOGIN/example-python-repo",
       "localPath": "D:/path/to/example-python-repo",
       "defaultBranch": "main",
+      "stage": "dev",
       "modes": ["plan", "implement"],
       "bootstrap": "python-venv-overlay",
       "enabled": true
@@ -21,6 +27,7 @@
       "repo": "YOUR_GITHUB_LOGIN/example-node-repo",
       "localPath": "D:/path/to/example-node-repo",
       "defaultBranch": "main",
+      "stage": "maintenance",
       "modes": ["plan", "implement"],
       "bootstrap": "node-junction",
       "verifyCommands": [
@@ -32,9 +39,22 @@
       "repo": "YOUR_GITHUB_LOGIN/ops-hub",
       "localPath": "D:/path/to/ops-hub",
       "defaultBranch": "main",
+      "stage": "maintenance",
       "modes": ["plan"],
       "bootstrap": "none",
       "enabled": true
+    },
+    {
+      "repo": "OTHER_ORG/readonly-collab-repo",
+      "localPath": "D:/path/to/collab-repo",
+      "defaultBranch": "main",
+      "stage": "collab",
+      "modes": [],
+      "bootstrap": "none",
+      "enabled": false,
+      "dashboardOnly": true,
+      "readOnly": true,
+      "projectSync": false
     }
   ]
 }

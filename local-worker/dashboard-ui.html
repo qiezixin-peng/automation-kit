@@ -1,0 +1,540 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>个人研发与运维总控台</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #0b0e14;
+      --bg-elevated: #121722;
+      --card: #161c29;
+      --card-hover: #1d2536;
+      --border: #253047;
+      --text: #e6ecf7;
+      --muted: #8b9bb4;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --green: #10b981;
+      --green-bg: rgba(16, 185, 129, 0.14);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.14);
+      --purple: #a855f7;
+      --purple-bg: rgba(168, 85, 247, 0.14);
+      --blue: #38bdf8;
+      --blue-bg: rgba(56, 189, 248, 0.14);
+      --radius: 10px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    [data-theme="light"] {
+      --bg: #f4f6fa;
+      --bg-elevated: #ffffff;
+      --card: #ffffff;
+      --card-hover: #f8fafc;
+      --border: #dce3ee;
+      --text: #111827;
+      --muted: #5b677a;
+      --green-bg: rgba(16, 185, 129, 0.12);
+      --red-bg: rgba(239, 68, 68, 0.1);
+      --amber-bg: rgba(245, 158, 11, 0.12);
+      --purple-bg: rgba(168, 85, 247, 0.1);
+      --blue-bg: rgba(56, 189, 248, 0.12);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.5;
+    }
+    a { color: inherit; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .container { max-width: 1520px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+
+    .topbar {
+      display: flex; flex-wrap: wrap; gap: 14px; align-items: center; justify-content: space-between;
+      background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 16px 20px;
+    }
+    .title-wrap h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+    .sub-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+      border-radius: 999px; font-size: 12px; border: 1px solid var(--border);
+      background: var(--card); color: var(--muted);
+    }
+    .pill.ok { color: var(--green); background: var(--green-bg); border-color: transparent; }
+    .pill.warn { color: var(--amber); background: var(--amber-bg); border-color: transparent; }
+    .pill.err { color: var(--red); background: var(--red-bg); border-color: transparent; }
+    .pill.active { color: var(--blue); background: var(--blue-bg); border-color: transparent; }
+
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    select, button, .btn {
+      font: inherit; font-size: 13px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--card); color: var(--text); padding: 7px 12px; cursor: pointer;
+    }
+    button:hover, .btn:hover { background: var(--card-hover); text-decoration: none; }
+    button.primary { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
+    button.primary:hover { background: var(--primary-hover); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px;
+    }
+    .kpi {
+      background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 14px 16px;
+    }
+    .kpi .label { font-size: 12px; color: var(--muted); }
+    .kpi .val { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+
+    .section-head {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      margin-bottom: 10px;
+    }
+    .section-head h2 { margin: 0; font-size: 16px; font-weight: 650; }
+    .filter-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+    .tab-btn {
+      padding: 4px 10px; font-size: 12px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--bg-elevated); color: var(--muted); cursor: pointer;
+    }
+    .tab-btn.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+
+    .kanban {
+      display: grid; grid-template-columns: repeat(5, minmax(220px, 1fr)); gap: 12px; overflow-x: auto;
+    }
+    .col {
+      background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 12px; display: flex; flex-direction: column; gap: 10px; min-height: 220px;
+    }
+    .col-head {
+      display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 650;
+      padding-bottom: 8px; border-bottom: 1px solid var(--border);
+    }
+    .col-count {
+      font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--card); color: var(--muted);
+    }
+    .kcard {
+      background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; display: flex; flex-direction: column; gap: 6px; transition: background 0.15s;
+    }
+    .kcard:hover { background: var(--card-hover); }
+    .kcard-title { font-size: 13px; font-weight: 600; word-break: break-word; }
+    .kcard-meta { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; font-size: 11px; }
+    .badge {
+      padding: 1px 6px; border-radius: 5px; font-size: 11px; border: 1px solid var(--border);
+      color: var(--muted); white-space: nowrap;
+    }
+    .badge.stage-dev { color: var(--blue); background: var(--blue-bg); border-color: transparent; }
+    .badge.stage-maint { color: var(--green); background: var(--green-bg); border-color: transparent; }
+    .badge.stage-collab { color: var(--amber); background: var(--amber-bg); border-color: transparent; }
+    .badge.stage-infra { color: var(--purple); background: var(--purple-bg); border-color: transparent; }
+    .badge.p0 { color: var(--red); background: var(--red-bg); border-color: transparent; font-weight: 600; }
+    .badge.p1 { color: var(--amber); background: var(--amber-bg); border-color: transparent; font-weight: 600; }
+    .badge.pr { color: var(--purple); background: var(--purple-bg); border-color: transparent; }
+
+    .repo-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px;
+    }
+    .rcard {
+      background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 14px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .rcard-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .rcard-name { font-size: 14px; font-weight: 650; word-break: break-all; }
+    .rcard-row {
+      display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted);
+    }
+    .status-dot { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--muted); }
+    .dot.success { background: var(--green); }
+    .dot.failure { background: var(--red); }
+    .dot.running { background: var(--amber); }
+
+    .bottom-grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; }
+    @media (max-width: 1024px) { .bottom-grid { grid-template-columns: 1fr; } }
+
+    .panel {
+      background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px;
+    }
+    .log-list { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto; }
+    .log-item {
+      background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 10px; font-size: 12px;
+    }
+    .log-item pre, .console {
+      margin: 6px 0 0; font-family: var(--font-mono); font-size: 11px; white-space: pre-wrap;
+      word-break: break-word; color: var(--muted);
+    }
+    .console {
+      background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; min-height: 150px; max-height: 260px; overflow-y: auto; color: var(--text);
+    }
+    .empty { font-size: 12px; color: var(--muted); padding: 12px 4px; text-align: center; }
+    details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); }
+    .dep-list { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px; }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; padding: 10px 14px; border-radius: 8px;
+      background: var(--bg-elevated); border: 1px solid var(--border); font-size: 13px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.35); display: none; z-index: 20;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="title-wrap">
+        <h1>个人研发与运维总控台</h1>
+        <div class="sub-pills" id="statusPills">
+          <span class="pill">加载状态中...</span>
+        </div>
+      </div>
+      <div class="controls">
+        <select id="repoSelect" title="选择执行仓库">
+          <option value="">全部启用仓库</option>
+        </select>
+        <select id="modeSelect" title="执行模式">
+          <option value="all">全部 (implement + plan)</option>
+          <option value="implement">仅 ai:implement</option>
+          <option value="plan">仅 ai:plan</option>
+        </select>
+        <button id="btnDryRun">Dry Run 扫单</button>
+        <button id="btnRunWorker" class="primary">立即执行队列</button>
+        <button id="btnSyncBoard">同步云端看板</button>
+        <button id="btnRefresh">刷新数据</button>
+        <a class="btn" href="__CLOUD_PROJECT_URL__" target="_blank" rel="noreferrer">GitHub 总看板 ↗</a>
+        <button id="btnTheme" title="切换浅色/深色">主题</button>
+      </div>
+    </header>
+
+    <section class="kpi-grid" id="kpiGrid"></section>
+
+    <section>
+      <div class="section-head">
+        <h2>AI 研发与运维流水线看板</h2>
+        <div class="filter-tabs" id="stageTabs">
+          <button class="tab-btn active" data-stage="all">全部</button>
+          <button class="tab-btn" data-stage="dev">开发中</button>
+          <button class="tab-btn" data-stage="maintenance">维护中</button>
+          <button class="tab-btn" data-stage="collab">协作仓</button>
+          <button class="tab-btn" data-stage="infra">底座</button>
+        </div>
+      </div>
+      <div class="kanban" id="kanbanBoard"></div>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <h2>全仓库实时健康墙</h2>
+        <span style="font-size:12px;color:var(--muted)" id="generatedTime"></span>
+      </div>
+      <div class="repo-grid" id="repoGrid"></div>
+    </section>
+
+    <section class="bottom-grid">
+      <div class="panel">
+        <div class="section-head">
+          <h2>本机 Antigravity 调度日志</h2>
+          <span style="font-size:12px;color:var(--muted)">来自 local-worker/.state/logs</span>
+        </div>
+        <div class="log-list" id="logList"></div>
+      </div>
+      <div class="panel">
+        <div class="section-head">
+          <h2>实时触发控制台</h2>
+          <span style="font-size:12px;color:var(--muted)" id="jobStatusBadge">空闲</span>
+        </div>
+        <pre class="console" id="jobConsole">点击右上角“Dry Run 扫单”、“立即执行队列”或“同步云端看板”查看实时输出...</pre>
+      </div>
+    </section>
+
+    <section class="panel">
+      <details id="depDetails">
+        <summary id="depSummary">Dependabot 自动依赖更新 PR（加载中...）</summary>
+        <div class="dep-list" id="depList"></div>
+      </details>
+    </section>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const CSRF_TOKEN = __DASHBOARD_CSRF_TOKEN__;
+    let currentData = null;
+    let stageFilter = 'all';
+    let jobPollTimer = null;
+
+    function esc(s) {
+      return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function fmtTime(iso) {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return esc(iso);
+      return d.toLocaleString('zh-CN', { hour12: false });
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      setTimeout(() => { el.style.display = 'none'; }, 3200);
+    }
+
+    function stageBadge(stage) {
+      if (stage === 'dev') return '<span class="badge stage-dev">开发中</span>';
+      if (stage === 'collab') return '<span class="badge stage-collab">协作仓</span>';
+      if (stage === 'infra') return '<span class="badge stage-infra">底座</span>';
+      return '<span class="badge stage-maint">维护中</span>';
+    }
+
+    function runDot(run) {
+      if (!run) return '<span class="status-dot"><span class="dot"></span>未配置</span>';
+      if (run.status !== 'completed') return `<a href="${esc(run.url)}" target="_blank" class="status-dot"><span class="dot running"></span>运行中 ↗</a>`;
+      if (run.conclusion === 'success') return `<a href="${esc(run.url)}" target="_blank" class="status-dot"><span class="dot success"></span>通过 ↗</a>`;
+      return `<a href="${esc(run.url)}" target="_blank" class="status-dot"><span class="dot failure"></span>${esc(run.conclusion || '失败')} ↗</a>`;
+    }
+
+    function matchesStage(itemStage) {
+      return stageFilter === 'all' || itemStage === stageFilter;
+    }
+
+    function renderOverview(data) {
+      currentData = data;
+      document.getElementById('generatedTime').textContent = '更新于 ' + fmtTime(data.generatedAt);
+
+      const sched = data.scheduler || {};
+      const lock = data.workerLock || {};
+      const pills = [];
+      if (sched.exists) {
+        const cls = sched.state === 'Ready' ? 'ok' : sched.state === 'Running' ? 'active' : 'warn';
+        pills.push(`<span class="pill ${cls}">定时任务：${esc(sched.state)} | 下次巡检：${fmtTime(sched.nextRunTime)}</span>`);
+      } else {
+        pills.push('<span class="pill warn">定时任务：未注册</span>');
+      }
+      pills.push(lock.active
+        ? `<span class="pill active">Antigravity 正在处理任务 (PID ${esc(lock.pid)})</span>`
+        : '<span class="pill">Worker 空闲待命（0 额度消耗）</span>');
+      document.getElementById('statusPills').innerHTML = pills.join('');
+
+      const repoSel = document.getElementById('repoSelect');
+      const prevVal = repoSel.value;
+      const enabledRepos = (data.repos || []).filter((r) => r.enabled && !r.dashboardOnly);
+      repoSel.innerHTML = '<option value="">全部启用仓库</option>' +
+        enabledRepos.map((r) => `<option value="${esc(r.repo)}">${esc(r.repo)}</option>`).join('');
+      if ([...repoSel.options].some((o) => o.value === prevVal)) repoSel.value = prevVal;
+
+      const totalRepos = (data.repos || []).length;
+      const ciPassCount = (data.repos || []).filter((r) => !r.ci || r.ci.conclusion === 'success').length;
+      const reviewCount = (data.kanban?.waiting_review || []).length;
+      const openIssueCount = (data.repos || []).reduce((acc, r) => acc + (r.openIssuesCount || 0), 0);
+      const alertCount = (data.repos || []).reduce((acc, r) => acc + (r.opsAlertCount || 0), 0);
+
+      document.getElementById('kpiGrid').innerHTML = [
+        { label: '纳入托管仓库', val: totalRepos, sub: `CI 正常 ${ciPassCount}/${totalRepos}` },
+        { label: '待 Review 队列', val: reviewCount },
+        { label: '活跃 Open Issue', val: openIssueCount },
+        { label: '未关闭运维告警', val: alertCount },
+        { label: 'Dependabot PR', val: (data.dependabotPrs || []).length },
+      ].map((k) => `<div class="kpi"><div class="label">${esc(k.label)}</div><div class="val">${esc(k.val)}</div></div>`).join('');
+
+      const colSpecs = [
+        { key: 'todo', title: 'Todo 待办 / 已出方案' },
+        { key: 'in_progress', title: 'In Progress 进行中' },
+        { key: 'waiting_review', title: 'Waiting Review 待合并' },
+        { key: 'blocked', title: 'Blocked 受阻' },
+        { key: 'done_recent', title: 'Done 近期已完成' },
+      ];
+
+      document.getElementById('kanbanBoard').innerHTML = colSpecs.map((spec) => {
+        const cards = (data.kanban?.[spec.key] || []).filter((c) => matchesStage(c.stage));
+        const body = cards.length
+          ? cards.map((c) => {
+              const pri = (c.labels || []).includes('priority:p0') ? '<span class="badge p0">P0</span>'
+                : (c.labels || []).includes('priority:p1') ? '<span class="badge p1">P1</span>' : '';
+              const kindBadge = c.kind === 'pr' ? '<span class="badge pr">PR</span>' : '<span class="badge">Issue</span>';
+              const extraLabels = (c.labels || [])
+                .filter((l) => l.startsWith('ai:') || l === 'type:ops' || l === 'type:feature' || l === 'type:bug')
+                .map((l) => `<span class="badge">${esc(l)}</span>`)
+                .join('');
+              return `<a class="kcard" href="${esc(c.url)}" target="_blank" rel="noreferrer">
+                <div class="kcard-meta">${stageBadge(c.stage)}${kindBadge}${pri}<span class="badge">${esc(c.repo.split('/')[1])} #${esc(c.number)}</span></div>
+                <div class="kcard-title">${esc(c.title)}</div>
+                <div class="kcard-meta">${extraLabels}</div>
+              </a>`;
+            }).join('')
+          : '<div class="empty">暂无条目</div>';
+        return `<div class="col"><div class="col-head"><span>${esc(spec.title)}</span><span class="col-count">${cards.length}</span></div>${body}</div>`;
+      }).join('');
+
+      const filteredRepos = (data.repos || []).filter((r) => matchesStage(r.stage));
+      document.getElementById('repoGrid').innerHTML = filteredRepos.map((r) => {
+        const dirtyTag = r.local.dirtyCount > 0
+          ? `<span class="badge" style="color:var(--amber)">本地未提交 ${r.local.dirtyCount} 个文件</span>`
+          : '<span class="badge">本地工作区干净</span>';
+        const ghUrl = `https://github.com/${r.repo}`;
+        return `<div class="rcard">
+          <div class="rcard-top">
+            <a class="rcard-name" href="${esc(ghUrl)}" target="_blank" rel="noreferrer">${esc(r.repo)} ↗</a>
+            ${stageBadge(r.stage)}
+          </div>
+          <div class="rcard-row"><span>本地分支：<code>${esc(r.local.branch || '?')}</code></span>${dirtyTag}</div>
+          <div class="rcard-row"><span>主干 CI (${esc(r.defaultBranch)})</span>${runDot(r.ci)}</div>
+          <div class="rcard-row"><span>定时健康巡检</span>${runDot(r.health)}</div>
+          <div class="rcard-row">
+            <span>Issue: ${r.openIssuesCount} | 告警: ${r.opsAlertCount}</span>
+            <span>待审 PR: ${r.reviewPrsCount} | Deps: ${r.dependabotPrsCount}</span>
+          </div>
+        </div>`;
+      }).join('');
+
+      const logs = data.recentRuns || [];
+      document.getElementById('logList').innerHTML = logs.length
+        ? logs.map((entry) => {
+            const detail = entry.results
+              ? JSON.stringify(entry.results)
+              : entry.selected
+                ? JSON.stringify(entry.selected)
+                : `检查 ${entry.checkedRepos?.length || 0} 仓, llmCalls=${entry.llmCalls ?? 0}`;
+            return `<div class="log-item">
+              <div style="display:flex;justify-content:space-between;gap:8px;">
+                <strong>${esc(entry.status)}</strong>
+                <span style="color:var(--muted)">${fmtTime(entry.timestamp)}</span>
+              </div>
+              <pre>${esc(detail)}</pre>
+            </div>`;
+          }).join('')
+        : '<div class="empty">暂无本地运行记录</div>';
+
+      const deps = (data.dependabotPrs || []).filter((d) => matchesStage(d.stage));
+      document.getElementById('depSummary').textContent = `Dependabot 自动依赖更新 PR（当前共 ${deps.length} 个，点击展开集中处理）`;
+      document.getElementById('depList').innerHTML = deps.length
+        ? deps.map((d) => `<a class="btn" href="${esc(d.url)}" target="_blank" rel="noreferrer">${esc(d.repo.split('/')[1])} #${esc(d.number)} · ${esc(d.title)} ↗</a>`).join('')
+        : '<div class="empty">暂无 Dependabot PR</div>';
+
+      updateJobPanel(data.activeJob);
+    }
+
+    function updateJobPanel(job) {
+      const badge = document.getElementById('jobStatusBadge');
+      const consoleEl = document.getElementById('jobConsole');
+      if (!job) {
+        badge.textContent = '空闲';
+        return;
+      }
+      badge.textContent = `${job.commandLabel} · ${job.status}`;
+      consoleEl.textContent = job.output || '任务启动中...';
+      consoleEl.scrollTop = consoleEl.scrollHeight;
+      if (job.status === 'running' && !jobPollTimer) {
+        jobPollTimer = setInterval(pollActiveJob, 1500);
+      } else if (job.status !== 'running' && jobPollTimer) {
+        clearInterval(jobPollTimer);
+        jobPollTimer = null;
+        fetchOverview(true);
+      }
+    }
+
+    async function pollActiveJob() {
+      try {
+        const res = await fetch('/api/actions/status');
+        if (!res.ok) return;
+        const data = await res.json();
+        updateJobPanel(data.activeJob);
+      } catch {
+        // Ignore transient poll errors.
+      }
+    }
+
+    async function fetchOverview(forceRefresh = false) {
+      try {
+        const res = await fetch('/api/overview' + (forceRefresh ? '?refresh=1' : ''));
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        renderOverview(data);
+      } catch (err) {
+        showToast('加载失败: ' + err.message);
+      }
+    }
+
+    async function postAction(endpoint, body = {}) {
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Dashboard-Token': CSRF_TOKEN,
+          },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || ('请求失败: HTTP ' + res.status));
+          return;
+        }
+        showToast('已启动后台执行: ' + data.job.commandLabel);
+        updateJobPanel(data.job);
+      } catch (err) {
+        showToast('触发失败: ' + err.message);
+      }
+    }
+
+    document.getElementById('stageTabs').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.tab-btn');
+      if (!btn) return;
+      stageFilter = btn.dataset.stage;
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      if (currentData) renderOverview(currentData);
+    });
+
+    document.getElementById('btnRefresh').addEventListener('click', () => {
+      showToast('正在从 GitHub 刷新最新状态...');
+      fetchOverview(true);
+    });
+    document.getElementById('btnSyncBoard').addEventListener('click', () => {
+      postAction('/api/actions/sync-board');
+    });
+    document.getElementById('btnDryRun').addEventListener('click', () => {
+      postAction('/api/actions/run-worker', {
+        repo: document.getElementById('repoSelect').value,
+        mode: document.getElementById('modeSelect').value,
+        dryRun: true,
+        continuous: true,
+        maxIssues: 5,
+      });
+    });
+    document.getElementById('btnRunWorker').addEventListener('click', () => {
+      postAction('/api/actions/run-worker', {
+        repo: document.getElementById('repoSelect').value,
+        mode: document.getElementById('modeSelect').value,
+        dryRun: false,
+        continuous: true,
+        maxIssues: 3,
+      });
+    });
+    document.getElementById('btnTheme').addEventListener('click', () => {
+      const cur = document.documentElement.getAttribute('data-theme');
+      const next = cur === 'light' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', next);
+      localStorage.setItem('dashboard-theme', next);
+    });
+
+    const savedTheme = localStorage.getItem('dashboard-theme');
+    if (savedTheme) document.documentElement.setAttribute('data-theme', savedTheme);
+
+    fetchOverview(false);
+  </script>
+</body>
+</html>
