@@ -7,6 +7,7 @@ import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { isPidAlive } from './antigravity-worker.mjs';
+import { loadIdeasStore, resolveTargetRepo, upsertIdeaRecord } from './idea-pipeline.mjs';
 import { deriveProjectStatus } from './project-sync.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -112,6 +113,41 @@ export function validateActionRequest(body, config) {
       dryRun: Boolean(payload.dryRun),
     },
   };
+}
+
+/**
+ * Validate a natural-language idea submission payload and resolve target repo.
+ */
+export function validateIdeaSubmission(body, config) {
+  const payload = body && typeof body === 'object' ? body : {};
+  const idea = String(payload.idea || '').trim();
+  if (!idea) {
+    return { ok: false, error: '请先输入你的想法或需求描述。' };
+  }
+  if (idea.length > 4000) {
+    return { ok: false, error: '单条想法描述请控制在 4000 字符以内。' };
+  }
+  const explicitRepo = payload.repo ? String(payload.repo).trim() : '';
+  const target = resolveTargetRepo(idea, explicitRepo, config);
+  if (!target.ok) {
+    return { ok: false, error: target.error, candidates: target.candidates || [] };
+  }
+  return { ok: true, value: { idea, repoCfg: target.repoCfg } };
+}
+
+/**
+ * Validate a human clarification reply for a blocked idea.
+ */
+export function validateIdeaReply(body) {
+  const payload = body && typeof body === 'object' ? body : {};
+  const reply = String(payload.reply || '').trim();
+  if (!reply) {
+    return { ok: false, error: '回复内容不能为空。' };
+  }
+  if (reply.length > 4000) {
+    return { ok: false, error: '回复内容请控制在 4000 字符以内。' };
+  }
+  return { ok: true, value: { reply } };
 }
 
 function execAsync(bin, args = [], { cwd = process.cwd(), timeoutMs = 20000 } = {}) {
@@ -361,10 +397,13 @@ export function createDashboardServer({
   uiHtmlPath = path.join(__dirname, 'dashboard-ui.html'),
   workerScriptPath = path.join(__dirname, 'antigravity-worker.mjs'),
   syncScriptPath = path.join(__dirname, 'project-sync.mjs'),
+  ideaPipelineScriptPath = path.join(__dirname, 'idea-pipeline.mjs'),
 } = {}) {
   const stateDir = path.join(path.dirname(workerScriptPath), '.state');
   const logsDir = path.join(stateDir, 'logs');
   const lockPath = path.join(stateDir, 'worker.lock');
+  const ideasPath = path.join(stateDir, 'ideas.json');
+  const tmpDir = path.join(stateDir, 'tmp');
   const startedAt = new Date().toISOString();
 
   let overviewCache = { ts: 0, promise: null, data: null };
@@ -425,6 +464,7 @@ export function createDashboardServer({
         scheduler,
         workerLock: readWorkerLockStatus(lockPath),
         recentRuns: parseRecentLogs(logsDir, 30),
+        ideas: loadIdeasStore(ideasPath),
         repos,
         kanban: groupKanbanItems(allCards),
         dependabotPrs: dependabotPrs.sort(
@@ -521,12 +561,13 @@ export function createDashboardServer({
         sendJson(res, 200, {
           activeJob,
           recentRuns: parseRecentLogs(logsDir, 15),
+          ideas: loadIdeasStore(ideasPath),
           workerLock: readWorkerLockStatus(lockPath),
         });
         return;
       }
 
-      if (req.method === 'POST' && pathname.startsWith('/api/actions/')) {
+      if (req.method === 'POST' && (pathname.startsWith('/api/actions/') || pathname.startsWith('/api/ideas'))) {
         if (!isLoopbackHost(req.headers.host) || !isLoopbackOrigin(req.headers.origin)) {
           sendJson(res, 403, { error: 'Forbidden non-loopback request' });
           return;
@@ -534,6 +575,87 @@ export function createDashboardServer({
         const providedToken = String(req.headers['x-dashboard-token'] || '');
         if (!providedToken || providedToken !== csrfToken) {
           sendJson(res, 403, { error: 'Missing or invalid X-Dashboard-Token' });
+          return;
+        }
+
+        if (pathname === '/api/ideas') {
+          if (activeJob && activeJob.status === 'running') {
+            sendJson(res, 409, { error: '已有后台任务正在执行，请等待当前任务完成后再提交新想法。', activeJob });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const config = loadConfig();
+          const check = validateIdeaSubmission(body, config);
+          if (!check.ok) {
+            sendJson(res, 400, { error: check.error, candidates: check.candidates || [] });
+            return;
+          }
+
+          const ideaRecord = {
+            id: crypto.randomUUID(),
+            repo: check.value.repoCfg.repo,
+            rawIdea: check.value.idea,
+            clarification: '',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            stage: 'queued',
+            currentStep: 1,
+            activeRole: '准备进入需求细化',
+            issueNumber: null,
+            issueUrl: null,
+            issueNodeId: null,
+            prNumber: null,
+            prUrl: null,
+            branch: null,
+            draft: false,
+            spec: null,
+            specReviewerNotes: null,
+            codeReviewSummary: null,
+            questionsForUser: [],
+            blockedReason: null,
+            timeline: [],
+          };
+          upsertIdeaRecord(ideasPath, ideaRecord);
+
+          const job = launchBackgroundJob(
+            'idea-pipeline',
+            `4-AI 接力 · ${check.value.repoCfg.repo.split('/').pop()}`,
+            ideaPipelineScriptPath,
+            ['--config', configPath, '--resume-id', ideaRecord.id],
+          );
+          sendJson(res, 202, { ok: true, idea: ideaRecord, job });
+          return;
+        }
+
+        const replyMatch = pathname.match(/^\/api\/ideas\/([^/]+)\/reply$/);
+        if (replyMatch) {
+          if (activeJob && activeJob.status === 'running') {
+            sendJson(res, 409, { error: '已有后台任务正在执行，请稍后再试。', activeJob });
+            return;
+          }
+          const ideaId = decodeURIComponent(replyMatch[1]);
+          const existing = loadIdeasStore(ideasPath).find((x) => x.id === ideaId);
+          if (!existing) {
+            sendJson(res, 404, { error: `未找到想法记录: ${ideaId}` });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const check = validateIdeaReply(body);
+          if (!check.ok) {
+            sendJson(res, 400, { error: check.error });
+            return;
+          }
+          fs.mkdirSync(tmpDir, { recursive: true });
+          const replyFile = path.join(tmpDir, `reply-${ideaId}-${Date.now()}.txt`);
+          fs.writeFileSync(replyFile, check.value.reply, 'utf8');
+
+          const job = launchBackgroundJob(
+            'idea-reply',
+            `恢复接力 · ${existing.repo.split('/').pop()}`,
+            ideaPipelineScriptPath,
+            ['--config', configPath, '--resume-id', ideaId, '--reply-file', replyFile],
+          );
+          sendJson(res, 202, { ok: true, idea: existing, job });
           return;
         }
 

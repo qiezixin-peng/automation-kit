@@ -198,6 +198,69 @@
     .blocked-banner.visible { display: flex; }
     .blocked-banner-title { font-size: 14px; font-weight: 700; color: var(--red); }
     .blocked-links { display: flex; flex-wrap: wrap; gap: 8px; }
+    .idea-intake {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .idea-form-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: flex-start;
+    }
+    .idea-textarea {
+      flex: 1 1 420px;
+      min-height: 62px;
+      resize: vertical;
+      font: inherit;
+      font-size: 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      padding: 9px 12px;
+    }
+    .idea-side { display: flex; flex-direction: column; gap: 8px; min-width: 220px; }
+    .idea-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 12px; }
+    @media (max-width: 600px) { .idea-list { grid-template-columns: 1fr; } }
+    .icard {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .icard.is-blocked { border-color: rgba(239, 68, 68, 0.55); }
+    .steps-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+    .step-pill {
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      background: var(--card);
+    }
+    .step-pill.done { color: var(--green); background: var(--green-bg); border-color: transparent; }
+    .step-pill.active { color: var(--blue); background: var(--blue-bg); border-color: transparent; font-weight: 600; }
+    .step-pill.blocked { color: var(--red); background: var(--red-bg); border-color: transparent; font-weight: 600; }
+    .reply-row { display: flex; gap: 8px; margin-top: 4px; }
+    .reply-input {
+      flex: 1;
+      font: inherit;
+      font-size: 12px;
+      padding: 6px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+    }
   </style>
 </head>
 <body>
@@ -227,11 +290,35 @@
       </div>
     </header>
 
+    <section class="idea-intake">
+      <div class="section-head" style="margin-bottom:0;">
+        <h2>💬 丢一个想法（4-AI 自动细化 → 方案评审 → 开发测试 → 独立审查 → PR）</h2>
+        <span style="font-size:12px;color:var(--muted)">全流程静默推进，仅卡壳或高危 L4 时通知你</span>
+      </div>
+      <div class="idea-form-row">
+        <textarea class="idea-textarea" id="ideaInput" placeholder="直接说大白话就行，例如：给 fanqie-collector 的 doctor --json 顺带输出当前版本号，方便排查环境"></textarea>
+        <div class="idea-side">
+          <select id="ideaRepoSelect" title="可选目标仓库">
+            <option value="">自动识别目标仓库（按名称/别名）</option>
+          </select>
+          <button id="btnSubmitIdea" class="primary">交给 AI 团队接力开发</button>
+        </div>
+      </div>
+    </section>
+
     <section class="kpi-grid" id="kpiGrid"></section>
 
     <section class="blocked-banner" id="blockedBanner">
       <div class="blocked-banner-title" id="blockedBannerTitle">有任务受阻等待人工决策或输入</div>
       <div class="blocked-links" id="blockedBannerLinks"></div>
+    </section>
+
+    <section id="ideasSection" style="display:none;">
+      <div class="section-head">
+        <h2>4-AI 接力流水线实时进度</h2>
+        <span style="font-size:12px;color:var(--muted)" id="ideasMeta"></span>
+      </div>
+      <div class="idea-list" id="ideaList"></div>
     </section>
 
     <section>
@@ -369,6 +456,15 @@
         enabledRepos.map((r) => `<option value="${esc(r.repo)}">${esc(r.repo)}</option>`).join('');
       if ([...repoSel.options].some((o) => o.value === prevVal)) repoSel.value = prevVal;
 
+      const ideaRepoSel = document.getElementById('ideaRepoSelect');
+      const prevIdeaRepo = ideaRepoSel.value;
+      const implRepos = enabledRepos.filter((r) => !r.readOnly && r.stage !== 'collab' && r.repo !== 'qiezixin-peng/ops-hub');
+      ideaRepoSel.innerHTML = '<option value="">自动识别目标仓库（按名称/别名）</option>' +
+        implRepos.map((r) => `<option value="${esc(r.repo)}">${esc(r.repo)}</option>`).join('');
+      if ([...ideaRepoSel.options].some((o) => o.value === prevIdeaRepo)) ideaRepoSel.value = prevIdeaRepo;
+
+      renderIdeas(data.ideas || []);
+
       const totalRepos = (data.repos || []).length;
       const ciPassCount = (data.repos || []).filter((r) => !r.ci || r.ci.conclusion === 'success').length;
       const reviewCount = (data.kanban?.waiting_review || []).length;
@@ -460,6 +556,74 @@
       updateJobPanel(data.activeJob);
     }
 
+    function renderIdeas(ideas) {
+      const sec = document.getElementById('ideasSection');
+      const list = document.getElementById('ideaList');
+      if (!Array.isArray(ideas) || ideas.length === 0) {
+        sec.style.display = 'none';
+        return;
+      }
+      sec.style.display = 'block';
+      document.getElementById('ideasMeta').textContent = `最近 ${ideas.length} 条想法接力记录`;
+      const labels = ['① 需求细化', '② 方案评审', '③ 自动开发', '④ 独立审查', '⑤ PR 待合并'];
+
+      list.innerHTML = ideas.slice(0, 8).map((item) => {
+        const curStep = Number(item.currentStep || 1);
+        const isBlocked = item.stage === 'blocked' || item.stage === 'failed';
+        const isDone = item.stage === 'pr_ready';
+        const pills = labels.map((lbl, idx) => {
+          const stepNum = idx + 1;
+          let cls = '';
+          if (isDone || stepNum < curStep) cls = 'done';
+          else if (stepNum === curStep) cls = isBlocked ? 'blocked' : 'active';
+          return `<span class="step-pill ${cls}">${esc(lbl)}</span>`;
+        }).join('');
+
+        const links = [
+          item.issueUrl ? `<a class="btn" href="${esc(item.issueUrl)}" target="_blank" rel="noreferrer">Issue #${esc(item.issueNumber)} ↗</a>` : '',
+          item.prUrl ? `<a class="btn" href="${esc(item.prUrl)}" target="_blank" rel="noreferrer">PR #${esc(item.prNumber || '')}${item.draft ? ' (Draft)' : ''} ↗</a>` : '',
+        ].filter(Boolean).join(' ');
+
+        const questions = (item.questionsForUser || []).length
+          ? `<div style="font-size:12px;color:var(--amber)">需要你决策：${esc(item.questionsForUser.join('；'))}</div>`
+          : '';
+        const blockedBox = isBlocked ? `
+          <div style="font-size:12px;color:var(--red)">卡点：${esc(item.blockedReason || '等待人工处理')}</div>
+          ${questions}
+          <div class="reply-row">
+            <input class="reply-input" id="reply-${esc(item.id)}" placeholder="直接在这里回复你的决定，点继续让 AI 接力跑完..." />
+            <button onclick="replyBlockedIdea('${esc(item.id)}')">回复并继续</button>
+          </div>` : '';
+
+        const timelineItems = (item.timeline || []).map((t) =>
+          `<div>• <strong>${esc(t.role)}</strong> [${esc(t.status)}]: ${esc(t.summary)}</div>`,
+        ).join('');
+
+        return `<div class="icard ${isBlocked ? 'is-blocked' : ''}">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">
+            <span class="badge">${esc(item.repo)}</span>
+            <span style="font-size:11px;color:var(--muted)">${fmtTime(item.updatedAt)}</span>
+          </div>
+          <div style="font-size:14px;font-weight:650;">${esc(item.spec?.title || item.rawIdea)}</div>
+          <div class="steps-bar">${pills}</div>
+          <div style="font-size:12px;color:var(--muted)">当前阶段：${esc(item.activeRole || item.stage)} ${links}</div>
+          ${blockedBox}
+          ${timelineItems ? `<details><summary>展开 4-AI 交接记录 (${(item.timeline || []).length})</summary><div style="margin-top:6px;font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px;">${timelineItems}</div></details>` : ''}
+        </div>`;
+      }).join('');
+    }
+
+    async function replyBlockedIdea(id) {
+      const input = document.getElementById(`reply-${id}`);
+      const reply = (input?.value || '').trim();
+      if (!reply) {
+        showToast('请先输入你的决定后再继续');
+        return;
+      }
+      await postAction(`/api/ideas/${encodeURIComponent(id)}/reply`, { reply });
+      if (input) input.value = '';
+    }
+
     function updateJobPanel(job) {
       const badge = document.getElementById('jobStatusBadge');
       const consoleEl = document.getElementById('jobConsole');
@@ -484,6 +648,7 @@
         const res = await fetch('/api/actions/status');
         if (!res.ok) return;
         const data = await res.json();
+        if (Array.isArray(data.ideas)) renderIdeas(data.ideas);
         updateJobPanel(data.activeJob);
       } catch {
         // Ignore transient poll errors.
@@ -514,12 +679,15 @@
         const data = await res.json();
         if (!res.ok) {
           showToast(data.error || ('请求失败: HTTP ' + res.status));
-          return;
+          return false;
         }
         showToast('已启动后台执行: ' + data.job.commandLabel);
+        if (data.idea) fetchOverview(false);
         updateJobPanel(data.job);
+        return true;
       } catch (err) {
         showToast('触发失败: ' + err.message);
+        return false;
       }
     }
 
@@ -556,6 +724,18 @@
         maxIssues: 3,
       });
     });
+    document.getElementById('btnSubmitIdea').addEventListener('click', async () => {
+      const input = document.getElementById('ideaInput');
+      const idea = (input.value || '').trim();
+      if (!idea) {
+        showToast('请先写一句话描述你的想法');
+        return;
+      }
+      const repo = document.getElementById('ideaRepoSelect').value;
+      const ok = await postAction('/api/ideas', { idea, repo });
+      if (ok) input.value = '';
+    });
+
     document.getElementById('btnTheme').addEventListener('click', () => {
       const cur = document.documentElement.getAttribute('data-theme');
       const next = cur === 'light' ? 'dark' : 'light';

@@ -19,12 +19,19 @@
     "windowsToast": true,
     "githubMention": true
   },
+  "pipeline": {
+    "maxSpecRounds": 2,
+    "maxFixRounds": 2,
+    "maxReviewRounds": 2,
+    "autoMerge": false
+  },
   "repos": [
     {
       "repo": "YOUR_GITHUB_LOGIN/example-python-repo",
       "localPath": "D:/path/to/example-python-repo",
       "defaultBranch": "main",
       "stage": "dev",
+      "aliases": ["example-python", "python示例"],
       "modes": ["plan", "implement"],
       "bootstrap": "python-venv-overlay",
       "enabled": true

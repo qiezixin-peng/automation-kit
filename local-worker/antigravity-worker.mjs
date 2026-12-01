@@ -525,7 +525,7 @@ export function buildPromptBrief({
   ].join('\n');
 }
 
-function appendLog(logsDir, entry) {
+export function appendLog(logsDir, entry) {
   fs.mkdirSync(logsDir, { recursive: true });
   const now = new Date();
   const stamp = [
@@ -547,7 +547,7 @@ function appendLog(logsDir, entry) {
   }
 }
 
-function ghJson(args, options = {}) {
+export function ghJson(args, options = {}) {
   const res = runCommand('gh', args, options);
   return JSON.parse(res.stdout || 'null');
 }
@@ -609,7 +609,7 @@ function fetchAuthorizedCandidates(config, opts) {
   return { queue: sortIssuesByPriority(valid), skipped };
 }
 
-function editIssueLabels(repo, issueNumber, { add = [], remove = [], existingLabels = [] }) {
+export function editIssueLabels(repo, issueNumber, { add = [], remove = [], existingLabels = [] }) {
   const existingSet = new Set(existingLabels);
   const toRemove = remove.filter((lbl) => existingSet.has(lbl));
   const args = ['issue', 'edit', String(issueNumber), '--repo', repo];
@@ -625,7 +625,7 @@ function editIssueLabels(repo, issueNumber, { add = [], remove = [], existingLab
   runCommand('gh', args);
 }
 
-function postIssueComment(repo, issueNumber, tmpDir, bodyText) {
+export function postIssueComment(repo, issueNumber, tmpDir, bodyText) {
   fs.mkdirSync(tmpDir, { recursive: true });
   const commentFile = path.join(tmpDir, `comment-${issueNumber}-${Date.now()}.md`);
   fs.writeFileSync(commentFile, bodyText, 'utf8');
@@ -642,7 +642,7 @@ function createJunction(linkPath, targetPath, createdJunctions) {
   createdJunctions.push(linkPath);
 }
 
-function bootstrapWorktree(repoCfg, wtPath) {
+export function bootstrapWorktree(repoCfg, wtPath) {
   const strategy = repoCfg.bootstrap || 'none';
   const createdJunctions = [];
   let createdVenvDir = null;
@@ -696,7 +696,7 @@ function bootstrapWorktree(repoCfg, wtPath) {
   return { createdJunctions, createdVenvDir };
 }
 
-function cleanupBootstrapArtifacts(wtPath, bootstrapState) {
+export function cleanupBootstrapArtifacts(wtPath, bootstrapState) {
   for (const linkPath of bootstrapState.createdJunctions || []) {
     if (!fs.existsSync(linkPath)) continue;
     const stat = fs.lstatSync(linkPath);
@@ -717,7 +717,7 @@ function cleanupBootstrapArtifacts(wtPath, bootstrapState) {
   }
 }
 
-function setupWorktree(repoCfg, worktreesDir, issueNumber, mode) {
+export function setupWorktree(repoCfg, worktreesDir, issueNumber, mode) {
   const defaultBranch = repoCfg.defaultBranch || 'main';
   runCommand('git', ['-C', repoCfg.localPath, 'fetch', 'origin', '--prune'], { timeoutMs: 120000 });
   fs.mkdirSync(worktreesDir, { recursive: true });
@@ -745,7 +745,7 @@ function setupWorktree(repoCfg, worktreesDir, issueNumber, mode) {
   return { wtPath, branchName, defaultBranch };
 }
 
-function teardownWorktree(repoCfg, wtPath, bootstrapState) {
+export function teardownWorktree(repoCfg, wtPath, bootstrapState) {
   try {
     cleanupBootstrapArtifacts(wtPath, bootstrapState);
   } finally {
@@ -759,7 +759,7 @@ function teardownWorktree(repoCfg, wtPath, bootstrapState) {
   }
 }
 
-function invokeAgy({
+export function invokeAgy({
   agyBin,
   wtPath,
   briefDir,
@@ -808,7 +808,7 @@ function invokeAgy({
   }
 }
 
-function verifyWorktree(config, repoCfg, wtPath) {
+export function verifyWorktree(config, repoCfg, wtPath) {
   const hasAeg = fs.existsSync(path.join(wtPath, '.engineering-guard'));
   if (hasAeg) {
     const aegBin = config.aegBin;
@@ -864,7 +864,7 @@ function verifyWorktree(config, repoCfg, wtPath) {
   };
 }
 
-function getChangedFiles(wtPath) {
+export function getChangedFiles(wtPath) {
   const res = runCommand('git', ['-C', wtPath, 'status', '--porcelain=v1', '-uall']);
   const files = [];
   for (const line of res.stdout.split(/\r?\n/)) {
@@ -876,7 +876,7 @@ function getChangedFiles(wtPath) {
   return files;
 }
 
-function trySyncProjectStatus(config, repoCfg, nodeId, statusName, labels = []) {
+export function trySyncProjectStatus(config, repoCfg, nodeId, statusName, labels = []) {
   if (!config?.project?.enabled || repoCfg?.projectSync === false || !nodeId) {
     return;
   }
@@ -896,7 +896,7 @@ function trySyncProjectStatus(config, repoCfg, nodeId, statusName, labels = []) 
   }
 }
 
-function formatMentionPrefix(config) {
+export function formatMentionPrefix(config) {
   if (config?.notifications?.enabled === false || config?.notifications?.githubMention === false) {
     return '';
   }

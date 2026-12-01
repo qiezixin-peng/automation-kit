@@ -11,6 +11,8 @@ import {
   isDependabotAuthor,
   parseRecentLogs,
   validateActionRequest,
+  validateIdeaReply,
+  validateIdeaSubmission,
 } from '../dashboard-server.mjs';
 
 test('isDependabotAuthor matches dependabot logins', () => {
@@ -119,8 +121,37 @@ test('createDashboardServer serves HTML, health, and enforces CSRF token on POST
       headers: { 'X-Dashboard-Token': 'wrong-token' },
     });
     assert.equal(badTokenPost.status, 403);
+
+    const blockedIdeaPost = await fetch(`${baseUrl}/api/ideas`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idea: 'test idea' }),
+    });
+    assert.equal(blockedIdeaPost.status, 403);
+
+    const badIdeaPayload = await fetch(`${baseUrl}/api/ideas`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Dashboard-Token': csrfToken },
+      body: JSON.stringify({ idea: '   ' }),
+    });
+    assert.equal(badIdeaPayload.status, 400);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('validateIdeaSubmission and validateIdeaReply sanitize inputs against config', () => {
+  const cfg = {
+    repos: [
+      { repo: 'qiezixin-peng/fanqie-collector', aliases: ['番茄'], modes: ['plan', 'implement'], enabled: true },
+    ],
+  };
+  const okSub = validateIdeaSubmission({ idea: '给番茄加版本字段' }, cfg);
+  assert.equal(okSub.ok, true);
+  assert.equal(okSub.value.repoCfg.repo, 'qiezixin-peng/fanqie-collector');
+
+  assert.equal(validateIdeaSubmission({ idea: '' }, cfg).ok, false);
+  assert.equal(validateIdeaReply({ reply: '选方案 A' }).ok, true);
+  assert.equal(validateIdeaReply({ reply: '' }).ok, false);
 });

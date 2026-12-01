@@ -1,0 +1,137 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  buildCodeReviewerBrief,
+  buildRefinerBrief,
+  buildSpecReviewerBrief,
+  extractStructuredVerdict,
+  loadIdeasStore,
+  resolveTargetRepo,
+  upsertIdeaRecord,
+} from '../idea-pipeline.mjs';
+
+const SAMPLE_CONFIG = {
+  repos: [
+    {
+      repo: 'qiezixin-peng/fanqie-collector',
+      stage: 'dev',
+      aliases: ['fanqie', '番茄采集', '番茄'],
+      modes: ['plan', 'implement'],
+      enabled: true,
+    },
+    {
+      repo: 'qiezixin-peng/OmniSearch',
+      stage: 'maintenance',
+      aliases: ['omnisearch', '搜索'],
+      modes: ['plan', 'implement'],
+      enabled: true,
+    },
+    {
+      repo: 'qiezixin-peng/ops-hub',
+      stage: 'maintenance',
+      aliases: ['ops-hub'],
+      modes: ['plan'],
+      enabled: true,
+    },
+    {
+      repo: 'GeojoL/ArtCooker',
+      stage: 'collab',
+      aliases: ['artcooker'],
+      modes: [],
+      enabled: false,
+      dashboardOnly: true,
+      readOnly: true,
+    },
+  ],
+};
+
+test('resolveTargetRepo matches explicit repo, Chinese/English aliases, and rejects disabled or ambiguous targets', () => {
+  const byAlias = resolveTargetRepo('帮我给番茄采集的 doctor 加上版本号', '', SAMPLE_CONFIG);
+  assert.equal(byAlias.ok, true);
+  assert.equal(byAlias.repoCfg.repo, 'qiezixin-peng/fanqie-collector');
+
+  const byExplicit = resolveTargetRepo('随便改一点', 'omnisearch', SAMPLE_CONFIG);
+  assert.equal(byExplicit.ok, true);
+  assert.equal(byExplicit.repoCfg.repo, 'qiezixin-peng/OmniSearch');
+
+  const rejectedCollab = resolveTargetRepo('改一下', 'GeojoL/ArtCooker', SAMPLE_CONFIG);
+  assert.equal(rejectedCollab.ok, false);
+
+  const rejectedPlanOnly = resolveTargetRepo('给 ops-hub 加功能', '', SAMPLE_CONFIG);
+  assert.equal(rejectedPlanOnly.ok, false);
+
+  const ambiguous = resolveTargetRepo('想把 omnisearch 和 番茄采集 打通', '', SAMPLE_CONFIG);
+  assert.equal(ambiguous.ok, false);
+  assert.match(ambiguous.error, /同时匹配多个仓库/);
+});
+
+test('extractStructuredVerdict extracts the final fenced JSON verdict cleanly', () => {
+  const response = [
+    '先看看示例：\n```json\n{"example": 1}\n```',
+    '最终结论如下：',
+    '```json',
+    '{"verdict":"APPROVE","summary":"测试充分","issues":[]}',
+    '```',
+  ].join('\n');
+  const verdict = extractStructuredVerdict(response);
+  assert.equal(verdict?.verdict, 'APPROVE');
+  assert.equal(verdict?.summary, '测试充分');
+  assert.equal(extractStructuredVerdict('no json here'), null);
+});
+
+test('refiner, spec reviewer, and code reviewer briefs include required framing and diff references', () => {
+  const refBrief = buildRefinerBrief({
+    repo: 'qiezixin-peng/fanqie-collector',
+    rawIdea: '加个版本号',
+    clarification: '仅输出到 JSON',
+    architectFeedback: '记得补单测',
+    worktreePath: 'D:\\wt\\fc',
+    round: 2,
+  });
+  assert.match(refBrief, /<USER_RAW_IDEA>[\s\S]*加个版本号[\s\S]*<\/USER_RAW_IDEA>/);
+  assert.match(refBrief, /<USER_CLARIFICATION>[\s\S]*仅输出到 JSON[\s\S]*<\/USER_CLARIFICATION>/);
+  assert.match(refBrief, /记得补单测/);
+
+  const specBrief = buildSpecReviewerBrief({
+    repo: 'qiezixin-peng/fanqie-collector',
+    rawIdea: '加个版本号',
+    spec: { title: 'feat(doctor): add version', proposedSolution: 'add version key' },
+    worktreePath: 'D:\\wt\\fc',
+  });
+  assert.match(specBrief, /feat\(doctor\): add version/);
+  assert.match(specBrief, /"verdict": "APPROVE"/);
+
+  const revBrief = buildCodeReviewerBrief({
+    repo: 'qiezixin-peng/fanqie-collector',
+    issueNumber: 8,
+    spec: { title: 'feat(doctor): add version', acceptanceCriteria: ['outputs version'] },
+    diffFilePath: 'D:\\state\\diff.txt',
+    changedFiles: ['src/fanqie_collector/doctor.py'],
+    verifySummary: 'AEG passed',
+    worktreePath: 'D:\\wt\\fc',
+  });
+  assert.match(revBrief, /D:\/state\/diff\.txt/);
+  assert.match(revBrief, /src\/fanqie_collector\/doctor\.py/);
+  assert.match(revBrief, /"verdict": "APPROVE"/);
+});
+
+test('upsertIdeaRecord and loadIdeasStore persist ideas newest-first', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ideas-store-'));
+  const storePath = path.join(tmp, 'ideas.json');
+  try {
+    upsertIdeaRecord(storePath, { id: 'a', createdAt: '2026-12-01T01:00:00Z', stage: 'queued' });
+    upsertIdeaRecord(storePath, { id: 'b', createdAt: '2026-12-01T02:00:00Z', stage: 'pr_ready' });
+    upsertIdeaRecord(storePath, { id: 'a', createdAt: '2026-12-01T01:00:00Z', stage: 'blocked' });
+
+    const loaded = loadIdeasStore(storePath);
+    assert.equal(loaded.length, 2);
+    assert.equal(loaded[0].id, 'b');
+    assert.equal(loaded[1].stage, 'blocked');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

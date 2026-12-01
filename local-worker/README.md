@@ -13,6 +13,21 @@
 6. **静默通知策略（`blocked-only`）**：日常新建 Issue（默认不再发欢迎刷屏评论）、正常出方案、正常开 PR 与零空转扫单均静默推进；**仅当发生 `status:blocked` 或 AEG 判定 `require_approval` 需要人工决策/输入时**，才在 GitHub `@qiezixin-peng` 并弹出本机 Windows 桌面通知（同一原因 24 小时去重不重复打扰）。
    * 若希望 GitHub App / 邮件同样完全静音、只在被 `@` 时通知，可在各仓库右上角 **Watch -> Participating and @mentions**。
 
+## 一句话丢想法 → 4-AI 自动接力开发（推荐入口）
+
+不用去 GitHub 填表或切换标签：打开本机总控台（`http://127.0.0.1:4789`）顶部的 **「💬 丢一个想法」** 输入框，直接说一句大白话，后台会自动依次串联 4 个独立 Antigravity 会话完成交付：
+
+1. **AI 1（需求细化师）**：读目标仓库代码，把模糊想法转成可执行规格并自动识别歧义；
+2. **AI 2（方案评审官）**：独立会话审核方案风险与架构边界，不通过打回 AI 1，通过则自动创建 GitHub Issue 并推入看板；
+3. **AI 3（研发工程师）**：在独立 `git worktree` 编写代码、补单测、自愈运行本地单测与 `aeg check`；
+4. **AI 4（独立审查官）**：换独立会话审查真实 `git diff` 与验收标准，发现问题打回 AI 3 返工；确认通过后推送分支并创建 PR（不自动合入 `main`，留给你最终审批合并）。
+
+命令行也可直接投递模糊想法：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\local-worker\submit-idea.ps1 -Idea "给 fanqie-collector 的 doctor --json 增加当前版本号字段"
+```
+
 ## 本机 Web 总控台 + 云端 GitHub 总看板
 
 1. **云端总看板（手机/电脑随时看）**：[个人研发与运维总控台](https://github.com/users/qiezixin-peng/projects/1)
