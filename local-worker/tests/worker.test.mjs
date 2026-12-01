@@ -76,10 +76,17 @@ test('verifyLabelActor enforces latest labeled actor equals allowedActor', () =>
 
 test('parseAegSummary parses continue, require_approval, and incomplete/failure states', () => {
   const okContinue = parseAegSummary(
-    JSON.stringify({ outcome: 'passed', workflow_action: 'continue', risk: { level: 'L1' }, tests: { passed: 4, failed: 0 }, unknowns: [] }),
+    JSON.stringify({
+      outcome: 'passed',
+      workflow_action: 'continue',
+      risk: { level: 'L1' },
+      tests: { executed: 3, cached: 1, failed: 0, execution_failed: 0 },
+      unknowns: [],
+    }),
     0,
   );
   assert.equal(okContinue.ok, true);
+  assert.equal(okContinue.testsPassed, 4);
   assert.equal(okContinue.requireApproval, false);
 
   const okApproval = parseAegSummary(

@@ -326,7 +326,10 @@ export function parseAegSummary(stdout, exitCode = 0) {
   const outcome = data.outcome || 'unknown';
   const workflowAction = data.workflow_action || data.workflowAction || 'stop';
   const unknowns = Array.isArray(data.unknowns) ? data.unknowns : [];
-  const testsFailed = Number(data.tests?.failed ?? 0);
+  const testsExecuted = Number(data.tests?.executed ?? 0);
+  const testsCached = Number(data.tests?.cached ?? 0);
+  const testsFailed = Number(data.tests?.failed ?? 0) + Number(data.tests?.execution_failed ?? 0);
+  const testsPassed = data.tests?.passed !== undefined ? Number(data.tests.passed) : testsExecuted + testsCached;
   const passed =
     exitCode === 0 &&
     outcome === 'passed' &&
@@ -339,7 +342,9 @@ export function parseAegSummary(stdout, exitCode = 0) {
     outcome,
     workflowAction,
     riskLevel: data.risk?.level || null,
-    testsPassed: Number(data.tests?.passed ?? 0),
+    testsPassed,
+    testsExecuted,
+    testsCached,
     testsFailed,
     unknowns,
     requireApproval: passed && workflowAction === 'require_approval',
