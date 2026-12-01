@@ -343,6 +343,8 @@ export function parseAgyJsonOutput(stdout) {
       status: 'PARSE_ERROR',
       conversationId: null,
       response: '',
+      error: null,
+      numTurns: 0,
       durationSeconds: null,
       usage: null,
       raw: null,
@@ -353,10 +355,24 @@ export function parseAgyJsonOutput(stdout) {
     status: data.status || 'UNKNOWN',
     conversationId: data.conversation_id || null,
     response: typeof data.response === 'string' ? data.response : '',
+    error: typeof data.error === 'string' ? data.error : null,
+    numTurns: Number(data.num_turns ?? 0),
     durationSeconds: data.duration_seconds ?? null,
     usage: data.usage ?? null,
     raw: data,
   };
+}
+
+const TRANSIENT_AGY_ERROR_RE = /\b(?:EOF|ECONNRESET|ETIMEDOUT|502|503)\b|connection reset|TLS handshake|deadline exceeded|temporary failure|socket hang up/i;
+
+/**
+ * Return true when an `agy` failure occurred before executing a model turn due to transient transport issues.
+ */
+export function isTransientAgyError(parsed, stderr = '') {
+  if (!parsed || parsed.ok) return false;
+  if (parsed.numTurns > 0) return false;
+  const text = [parsed.error || '', stderr || ''].join(' ');
+  return TRANSIENT_AGY_ERROR_RE.test(text);
 }
 
 /**
@@ -715,6 +731,10 @@ function teardownWorktree(repoCfg, wtPath, bootstrapState) {
   }
 }
 
+function sleepSyncMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 function invokeAgy({
   agyBin,
   wtPath,
@@ -725,6 +745,7 @@ function invokeAgy({
   model = null,
   effort = null,
   timeoutSeconds = 600,
+  maxTransientRetries = 2,
 }) {
   const args = [];
   if (resumeConversationId) {
@@ -751,13 +772,19 @@ function invokeAgy({
     `--print=Read the task brief file at "${safeBrief}" in full and execute it strictly.`,
   );
 
-  const res = runCommand(agyBin, args, {
-    cwd: wtPath,
-    timeoutMs: (timeoutSeconds + 60) * 1000,
-    allowFailure: true,
-  });
-  const parsed = parseAgyJsonOutput(res.stdout);
-  return { ...parsed, rawExitCode: res.exitCode, stderr: res.stderr.trim() };
+  for (let attempt = 0; attempt <= maxTransientRetries; attempt += 1) {
+    const res = runCommand(agyBin, args, {
+      cwd: wtPath,
+      timeoutMs: (timeoutSeconds + 60) * 1000,
+      allowFailure: true,
+    });
+    const parsed = parseAgyJsonOutput(res.stdout);
+    const stderr = res.stderr.trim();
+    if (!isTransientAgyError(parsed, stderr) || attempt === maxTransientRetries) {
+      return { ...parsed, rawExitCode: res.exitCode, stderr };
+    }
+    sleepSyncMs(2500 * (attempt + 1));
+  }
 }
 
 function verifyWorktree(config, repoCfg, wtPath) {
@@ -878,6 +905,7 @@ function handlePlanIssue(config, opts, item, dirs) {
         add: ['status:blocked'],
         existingLabels: ['status:in-progress'],
       });
+      const errDetail = agyRes.error || agyRes.stderr;
       postIssueComment(
         repo,
         issue.number,
@@ -886,7 +914,7 @@ function handlePlanIssue(config, opts, item, dirs) {
           `⚠️ 本机 Antigravity (` + '`ai:plan`' + `) 分析未成功完成，已标记 \`status:blocked\`。`,
           ``,
           `- 状态：\`${agyRes.status}\` (exit=${agyRes.rawExitCode})`,
-          agyRes.stderr ? `- 错误信息：\`${agyRes.stderr.slice(0, 400)}\`` : '',
+          errDetail ? `- 错误信息：\`${errDetail.slice(0, 400)}\`` : '',
         ].filter(Boolean).join('\n'),
       );
       return { repo, issue: issue.number, action: 'plan', status: 'failed', agyStatus: agyRes.status };

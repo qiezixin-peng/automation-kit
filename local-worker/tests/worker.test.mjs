@@ -9,6 +9,7 @@ import {
   buildPromptBrief,
   buildWorktreeSlug,
   isSensitivePath,
+  isTransientAgyError,
   parseAegSummary,
   parseAgyJsonOutput,
   parseCliArgs,
@@ -96,10 +97,26 @@ test('parseAegSummary parses continue, require_approval, and incomplete/failure 
 });
 
 test('parseAgyJsonOutput handles clean JSON and noisy prefix', () => {
-  const parsed = parseAgyJsonOutput('warning line\n{"conversation_id":"abc-1","status":"SUCCESS","response":"hello","duration_seconds":1.2}\n');
+  const parsed = parseAgyJsonOutput('warning line\n{"conversation_id":"abc-1","status":"SUCCESS","response":"hello","num_turns":1,"duration_seconds":1.2}\n');
   assert.equal(parsed.ok, true);
   assert.equal(parsed.conversationId, 'abc-1');
   assert.equal(parsed.response, 'hello');
+  assert.equal(parsed.numTurns, 1);
+});
+
+test('isTransientAgyError retries only zero-turn network errors', () => {
+  const eofErr = parseAgyJsonOutput(JSON.stringify({
+    status: 'ERROR',
+    error: 'Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF',
+    num_turns: 0,
+  }));
+  assert.equal(isTransientAgyError(eofErr, ''), true);
+
+  const afterTurn = parseAgyJsonOutput(JSON.stringify({ status: 'ERROR', error: 'EOF', num_turns: 2 }));
+  assert.equal(isTransientAgyError(afterTurn, ''), false);
+
+  const authErr = parseAgyJsonOutput(JSON.stringify({ status: 'ERROR', error: 'Invalid credentials', num_turns: 0 }));
+  assert.equal(isTransientAgyError(authErr, ''), false);
 });
 
 test('isSensitivePath blocks secrets while allowing .env.example', () => {
