@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>个人研发与运维总控台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="breadcrumb">
+      <a href="#inbox" id="brandReset" class="brand-link">
+        <span class="brand-badge">AI</span>
+        <span>研发工作台</span>
+      </a>
+      <span class="sep">/</span>
+      <span id="breadcrumbRepo" class="breadcrumb-current">待办收件箱</span>
+    </div>
+    <div class="header-right">
+      <button class="status-chip info" id="chipSub" title="点击切换当月主力订阅">主力 · 加载中</button>
+      <button class="status-chip" id="chipFree" title="点击设置 FreeLLMAPI 免费池">免费池 · 检测中</button>
+      <button class="ghost kbd-trigger" id="btnOpenCmd" title="快速切换仓库 (Ctrl+K)">
+        <span>切换仓库</span>
+        <kbd>Ctrl K</kbd>
+      </button>
+      <button class="ghost" id="btnRefresh">刷新</button>
+      <a class="btn ghost" id="cloudBoardLink" href="__CLOUD_PROJECT_URL__" target="_blank" rel="noreferrer">云看板 ↗</a>
+      <button class="ghost" id="btnOpenSettings">设置</button>
+      <button class="ghost" id="btnTheme" title="切换浅色/深色">◐</button>
+    </div>
+  </header>
+
+  <div class="global-blocked" id="globalBlockedBar">
+    <span id="globalBlockedText" class="global-blocked-text"></span>
+    <div id="globalBlockedActions" class="global-blocked-actions"></div>
+  </div>
+
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar" aria-label="仓库导航"></aside>
+    <main class="main-workspace" id="mainWorkspace">
+      <section id="inboxView" class="workspace-view"></section>
+      <section id="repoView" class="workspace-view" style="display:none;"></section>
+    </main>
+  </div>
+
+  <!-- Slide-over Branch Detail & Diff Drawer -->
+  <div class="drawer-backdrop" id="branchDetailDrawer" aria-hidden="true">
+    <aside class="drawer drawer-wide" role="dialog" aria-label="分叉分支详情">
+      <div class="drawer-head">
+        <div style="min-width:0;">
+          <div style="font-size:12px;color:var(--text-muted);" id="detailRepoMeta">分支详情</div>
+          <h2 id="detailBranchTitle" style="font-family:var(--font-mono);font-size:15px;">—</h2>
+        </div>
+        <button class="ghost" id="btnCloseDetailDrawer" aria-label="关闭详情">✕</button>
+      </div>
+      <div class="drawer-body" id="detailDrawerBody"></div>
+      <div class="drawer-foot" id="detailDrawerFoot"></div>
+    </aside>
+  </div>
+
+  <!-- Slide-over Settings Drawer -->
+  <div class="drawer-backdrop" id="settingsDrawer" aria-hidden="true">
+    <aside class="drawer" role="dialog" aria-label="设置与维护">
+      <div class="drawer-head">
+        <h2>设置与维护</h2>
+        <button class="ghost" id="btnCloseDrawer" aria-label="关闭设置">✕</button>
+      </div>
+      <div class="drawer-tabs">
+        <button class="dtab active" data-tab="models">模型与免费池</button>
+        <button class="dtab" data-tab="ops">仓库与维护</button>
+      </div>
+      <div class="drawer-body">
+        <div class="tab-pane active" id="pane-models">
+          <label class="field">
+            <span>当月主力订阅模型（方案评审、核心开发、高危终审）</span>
+            <select id="subProviderSelect"></select>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="flEnabledCheckbox" />
+            <span>启用 FreeLLMAPI 免费池分流（AI 0 分叉路由、需求细化、常规审查自动省主力额度）</span>
+          </label>
+          <div class="probe-status" id="flProbeStatus">等待探测...</div>
+          <label class="field">
+            <span>FreeLLMAPI 选模策略</span>
+            <select id="flModelSelect">
+              <option value="auto:smart">auto:smart（优先高智商）</option>
+              <option value="auto:balanced">auto:balanced（稳定+速度均衡）</option>
+              <option value="auto:reliable">auto:reliable（优先高可用率）</option>
+              <option value="auto:fast">auto:fast（极速响应）</option>
+              <option value="auto">auto（桌面端 Fallback 链）</option>
+            </select>
+          </label>
+          <details>
+            <summary>连接与密钥设置 <span id="flKeyStatusBadge"></span></summary>
+            <div class="details-stack">
+              <label class="field">
+                <span>本机网关地址</span>
+                <input type="url" id="flBaseUrlInput" placeholder="http://127.0.0.1:31415/v1" />
+              </label>
+              <label class="field">
+                <span>FreeLLMAPI 统一 Key（留空保持已存密钥）</span>
+                <input type="password" id="flApiKeyInput" placeholder="粘贴 Copy Key" autocomplete="off" />
+              </label>
+            </div>
+          </details>
+          <div class="row-gap">
+            <button id="btnProbeFreeLlmApi">探测连通</button>
+            <button id="btnSaveModelSettings" class="primary">保存配置</button>
+          </div>
+          <div>
+            <div class="field-caption">当前各环节分工</div>
+            <div class="role-grid" id="roleRoutingPills"></div>
+          </div>
+        </div>
+
+        <div class="tab-pane" id="pane-ops">
+          <div class="row-between">
+            <span class="pill" id="schedulerPill">定时巡检：检查中</span>
+            <span class="muted-xs" id="generatedTime"></span>
+          </div>
+          <div class="row-gap">
+            <button id="btnRunWorker" class="primary">立即检查待办 Issue</button>
+            <button id="btnSyncBoard">同步云端看板</button>
+          </div>
+          <table class="repo-table">
+            <thead>
+              <tr>
+                <th>仓库</th>
+                <th>本地分支</th>
+                <th>主干 CI</th>
+              </tr>
+            </thead>
+            <tbody id="repoTableBody"></tbody>
+          </table>
+          <details>
+            <summary>最近后台运行日志</summary>
+            <div class="timeline-box" id="logList">暂无日志</div>
+          </details>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Ctrl+K Command Palette Modal -->
+  <div class="cmd-backdrop" id="cmdPaletteModal" aria-hidden="true">
+    <div class="cmd-dialog" role="dialog" aria-label="快速切换仓库">
+      <input type="text" id="cmdSearchInput" placeholder="输入短仓库名快速跳转（如 fanqie、ArtCooker），或输入 inbox 返回收件箱..." />
+      <div class="cmd-list" id="cmdRepoList"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    window.__DASHBOARD_BOOTSTRAP__ = {
+      csrfToken: __DASHBOARD_CSRF_TOKEN__,
+      cloudProjectUrl: "__CLOUD_PROJECT_URL__",
+    };
+  </script>
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

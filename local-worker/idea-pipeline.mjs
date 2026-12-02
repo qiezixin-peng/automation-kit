@@ -17,6 +17,7 @@ import {
   ghJson,
   invokeAgy,
   isProtectedBranchName,
+  isSafeTargetBranchName,
   isSensitivePath,
   postIssueComment,
   releaseLock,
@@ -28,6 +29,7 @@ import {
 } from './antigravity-worker.mjs';
 import { notifyIfBlocked } from './notifier.mjs';
 import { invokeAgent, invokeAgentJsonVerdict, selectCodeReviewRole } from './agent-runner.mjs';
+import { buildWorkstreamsForRepo, decideBranchRoute } from './branch-intelligence.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -549,6 +551,127 @@ function blockIdea({ config, repoCfg, dirs, ideaStorePath, ideaRecord, role, rea
     url: ideaRecord.issueUrl || `https://github.com/${repo}`,
   });
   return ideaRecord;
+}
+
+/**
+ * Run AI 0 (`branch_router`) to decide whether an incoming `auto` idea stacks onto an
+ * existing unmerged fork branch or starts a fresh branch off the protected mainline.
+ */
+export async function runBranchRouteRelay({
+  config,
+  repoCfg,
+  dirs,
+  ideaStorePath,
+  ideaRecord,
+  fetchPrsFn = null,
+  decideRouteFn = decideBranchRoute,
+  runCommandFn = runCommand,
+}) {
+  ideaRecord.stage = 'routing';
+  ideaRecord.currentStep = 0;
+  ideaRecord.activeRole = 'AI 0 · 智能判断分叉归属';
+  upsertIdeaRecord(ideaStorePath, ideaRecord);
+
+  if (repoCfg.localPath && fs.existsSync(repoCfg.localPath)) {
+    runCommandFn('git', ['-C', repoCfg.localPath, 'fetch', 'origin', '--prune'], {
+      allowFailure: true,
+      timeoutMs: 60000,
+    });
+  }
+
+  let openPrs = [];
+  if (typeof fetchPrsFn === 'function') {
+    openPrs = await fetchPrsFn();
+  } else {
+    try {
+      const prs = ghJson(['api', `repos/${repoCfg.repo}/pulls?state=open&per_page=50`], { allowFailure: true });
+      if (Array.isArray(prs)) {
+        openPrs = prs.filter((p) => !String(p.user?.login || '').toLowerCase().includes('dependabot'));
+      }
+    } catch {
+      openPrs = [];
+    }
+  }
+
+  const ideas = loadIdeasStore(ideaStorePath).filter((x) => x.id !== ideaRecord.id);
+  const workstreams = buildWorkstreamsForRepo({
+    repoCfg,
+    openPrs,
+    ideas,
+    runCommandFn,
+    includeUnmergedWithoutPr: true,
+  });
+
+  const combinedIdea = [ideaRecord.rawIdea, ideaRecord.clarification].filter(Boolean).join('\n');
+  const decision = await decideRouteFn({
+    config,
+    repoCfg,
+    rawIdea: combinedIdea,
+    workstreams,
+    dirs,
+    runCommandFn,
+  });
+
+  ideaRecord.branchDecision = decision;
+  ideaRecord.modelTrace = ideaRecord.modelTrace || {};
+  ideaRecord.modelTrace.ai0 = decision.providerLabel || 'AI 0';
+
+  const defaultBranch = repoCfg.defaultBranch || 'main';
+  if (
+    decision.action === 'stack' &&
+    decision.targetBranch &&
+    isSafeTargetBranchName(decision.targetBranch, defaultBranch)
+  ) {
+    ideaRecord.branchMode = 'stack';
+    ideaRecord.targetBranch = decision.targetBranch;
+    ideaRecord.branch = decision.targetBranch;
+    ideaRecord.branchDecisionResolved = true;
+    ideaRecord.routeCandidates = [];
+    pushTimeline(
+      ideaStorePath,
+      ideaRecord,
+      `AI 0 · 分叉归属 (${ideaRecord.modelTrace.ai0})`,
+      'done',
+      `智能归入已有分叉 ${decision.targetBranch}：${decision.reason}`,
+    );
+    return { ok: true, decision };
+  }
+
+  if (decision.action === 'new') {
+    ideaRecord.branchMode = 'new';
+    ideaRecord.targetBranch = null;
+    ideaRecord.branch = null;
+    ideaRecord.branchDecisionResolved = true;
+    ideaRecord.routeCandidates = [];
+    pushTimeline(
+      ideaStorePath,
+      ideaRecord,
+      `AI 0 · 分叉归属 (${ideaRecord.modelTrace.ai0})`,
+      'done',
+      `新开独立分叉：${decision.reason}`,
+    );
+    return { ok: true, decision };
+  }
+
+  ideaRecord.branchDecisionResolved = false;
+  ideaRecord.routeCandidates = workstreams.slice(0, 5).map((w) => ({
+    branch: w.branch,
+    prNumber: w.pr?.number ?? null,
+    prTitle: w.pr?.title ?? null,
+    summary: w.summary || w.branch,
+    files: (w.files || []).slice(0, 6).map((f) => f.path),
+  }));
+  blockIdea({
+    config,
+    repoCfg,
+    dirs,
+    ideaStorePath,
+    ideaRecord,
+    role: 'AI 0 · 分叉归属路由',
+    reason: decision.reason,
+    questions: [decision.question || '请选择要把这个想法叠加到哪条分叉，还是从 main 新开独立分叉？'],
+  });
+  return { ok: false, decision };
 }
 
 async function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model, effort }) {
@@ -1185,6 +1308,9 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
       ``,
       `## 4-AI 接力摘要`,
       ``,
+      ideaRecord.branchDecision?.reason
+        ? `- **⓪ 分叉路由 (${trace.ai0 || 'AI 0'})**：${ideaRecord.branchDecision.reason}`
+        : '',
       `- **① 需求细化 (AI 1 · ${trace.ai1 || 'AI 1'})**：${spec.problem}`,
       `- **② 方案评审 (AI 2 · ${trace.ai2 || 'AI 2'})**：${ideaRecord.specReviewerNotes || '通过'}`,
       `- **③ 自动开发 (AI 3 · ${trace.ai3 || ai3Label})**：${agyDevRes.response.trim().slice(0, 3000) || cleanTitle}`,
@@ -1382,6 +1508,20 @@ export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, 
   try {
     upsertIdeaRecord(ideaStorePath, ideaRecord);
 
+    if (ideaRecord.branchMode === 'auto' && !ideaRecord.branchDecisionResolved) {
+      const routeResult = await runBranchRouteRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord });
+      if (!routeResult.ok) {
+        appendLog(dirs.logs, {
+          timestamp: new Date().toISOString(),
+          status: 'idea_blocked',
+          ideaId: ideaRecord.id,
+          repo: ideaRecord.repo,
+          reason: ideaRecord.blockedReason,
+        });
+        return ideaRecord;
+      }
+    }
+
     let spec = ideaRecord.spec;
     let issueType = ['type:feature', 'type:bug', 'type:chore'].includes(spec?.issueType) ? spec.issueType : 'type:feature';
     let priority = ['priority:p0', 'priority:p1', 'priority:p2'].includes(spec?.priority) ? spec.priority : 'priority:p2';
@@ -1452,7 +1592,7 @@ function parsePipelineArgs(argv) {
     resumeId: null,
     reply: null,
     replyFile: null,
-    branchMode: 'new',
+    branchMode: null,
     targetBranch: null,
     model: null,
     effort: null,
@@ -1477,14 +1617,14 @@ function parsePipelineArgs(argv) {
     else if (arg === '--model') opts.model = next().trim();
     else if (arg === '--effort') opts.effort = next().trim();
     else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node local-worker/idea-pipeline.mjs [--repo <owner/name>] [--branch-mode new|stack] [--target-branch <branch>] (--idea <text> | --idea-file <path> | --resume-id <id>) [--reply-file <path>]');
+      console.log('Usage: node local-worker/idea-pipeline.mjs [--repo <owner/name>] [--branch-mode auto|new|stack] [--target-branch <branch>] (--idea <text> | --idea-file <path> | --resume-id <id>) [--reply-file <path>]');
       process.exit(0);
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
   }
-  if (!['new', 'stack'].includes(opts.branchMode)) {
-    throw new Error(`Invalid --branch-mode: ${opts.branchMode} (expected new|stack)`);
+  if (opts.branchMode && !['auto', 'new', 'stack'].includes(opts.branchMode)) {
+    throw new Error(`Invalid --branch-mode: ${opts.branchMode} (expected auto|new|stack)`);
   }
   return opts;
 }
@@ -1518,42 +1658,84 @@ if (isEntryPoint) {
       if (!ideaRecord) {
         throw new Error(`Idea record not found: ${opts.resumeId}`);
       }
+      const repoCfg = (config.repos || []).find((r) => r.repo === ideaRecord.repo);
+      const defaultBranch = repoCfg?.defaultBranch || 'main';
+      if (opts.branchMode === 'new') {
+        ideaRecord.branchMode = 'new';
+        ideaRecord.targetBranch = null;
+        ideaRecord.branch = null;
+        ideaRecord.branchDecisionResolved = true;
+        ideaRecord.routeCandidates = [];
+        ideaRecord.branchDecision = {
+          ...(ideaRecord.branchDecision || {}),
+          action: 'new',
+          targetBranch: null,
+          routedBy: 'human',
+          reason: '人工确认从 main 新开独立分叉',
+        };
+        pushTimeline(ideaStorePath, ideaRecord, '人工决策 · 分叉归属', 'done', '已确认从 main 新开独立分叉');
+      } else if (opts.branchMode === 'stack') {
+        if (!opts.targetBranch || !isSafeTargetBranchName(opts.targetBranch, defaultBranch)) {
+          throw new Error(`叠加分叉模式必须指定安全的非主线 --target-branch，收到: ${opts.targetBranch || '(empty)'}`);
+        }
+        ideaRecord.branchMode = 'stack';
+        ideaRecord.targetBranch = opts.targetBranch;
+        ideaRecord.branch = opts.targetBranch;
+        ideaRecord.branchDecisionResolved = true;
+        ideaRecord.routeCandidates = [];
+        ideaRecord.branchDecision = {
+          ...(ideaRecord.branchDecision || {}),
+          action: 'stack',
+          targetBranch: opts.targetBranch,
+          routedBy: 'human',
+          reason: `人工确认叠加到已有分叉 ${opts.targetBranch}`,
+        };
+        pushTimeline(ideaStorePath, ideaRecord, '人工决策 · 分叉归属', 'done', `已确认叠加到分叉 ${opts.targetBranch}`);
+      }
+
       const replyText = opts.replyFile ? fs.readFileSync(opts.replyFile, 'utf8').trim() : (opts.reply || '').trim();
       if (replyText) {
         ideaRecord.clarification = [ideaRecord.clarification, replyText].filter(Boolean).join('\n\n');
         ideaRecord.stage = 'queued';
-      } else if (ideaRecord.stage === 'blocked') {
+      } else if (opts.branchMode === 'new' || opts.branchMode === 'stack' || ideaRecord.stage === 'blocked') {
         ideaRecord.stage = 'queued';
       }
       ideaRecord.blockedReason = null;
       ideaRecord.questionsForUser = [];
     } else {
+      const effectiveBranchMode = opts.branchMode || (opts.targetBranch ? 'stack' : 'auto');
       const rawIdea = (opts.ideaFile ? fs.readFileSync(opts.ideaFile, 'utf8') : opts.idea || '').trim();
       const target = resolveTargetRepo(rawIdea, opts.repo, config);
       if (!target.ok) {
         throw new Error(target.error);
       }
-      if (opts.branchMode === 'stack' && !opts.targetBranch) {
+      if (effectiveBranchMode === 'stack' && !opts.targetBranch) {
         throw new Error('叠加分叉模式必须指定 --target-branch <branch>');
+      }
+      if (effectiveBranchMode === 'stack' && !isSafeTargetBranchName(opts.targetBranch, target.repoCfg.defaultBranch || 'main')) {
+        throw new Error(`不允许在受保护主线或非法分支上开发: ${opts.targetBranch}`);
       }
       ideaRecord = {
         id: crypto.randomUUID(),
         repo: target.repoCfg.repo,
         rawIdea,
         clarification: '',
-        branchMode: opts.branchMode,
-        targetBranch: opts.branchMode === 'stack' ? opts.targetBranch : null,
+        branchMode: effectiveBranchMode,
+        targetBranch: effectiveBranchMode === 'stack' ? opts.targetBranch : null,
+        branchDecision: null,
+        branchDecisionResolved: effectiveBranchMode !== 'auto',
+        routeCandidates: [],
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         stage: 'queued',
-        currentStep: 1,
-        activeRole: '准备进入需求细化',
+        currentStep: effectiveBranchMode === 'auto' ? 0 : 1,
+        activeRole: effectiveBranchMode === 'auto' ? 'AI 0 · 智能判断分叉归属' : '准备进入需求细化',
         issueNumber: null,
         issueUrl: null,
         issueNodeId: null,
         prNumber: null,
         prUrl: null,
-        branch: opts.branchMode === 'stack' ? opts.targetBranch : null,
+        branch: effectiveBranchMode === 'stack' ? opts.targetBranch : null,
         draft: false,
         spec: null,
         specReviewerNotes: null,

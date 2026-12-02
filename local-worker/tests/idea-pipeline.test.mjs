@@ -13,6 +13,7 @@ import {
   invokeAgyJsonVerdict,
   loadIdeasStore,
   resolveTargetRepo,
+  runBranchRouteRelay,
   upsertIdeaRecord,
 } from '../idea-pipeline.mjs';
 
@@ -238,4 +239,75 @@ test('buildRefinerBrief, buildSpecReviewerBrief, and buildDeveloperBrief include
   });
   assert.match(devBrief, /## Stacked Fork-Branch Context/);
   assert.match(devBrief, /`ai\/issue-8`/);
+});
+
+test('runBranchRouteRelay transitions auto ideas cleanly to stack, new, or ask-blocked with candidates', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'route-relay-'));
+  const ideasPath = path.join(tmp, 'ideas.json');
+  const dirs = { state: tmp, logs: tmp, briefs: tmp, tmp, worktrees: tmp };
+  const cfg = { notifications: { policy: 'off' } };
+  const repoCfg = { repo: 'qiezixin-peng/fanqie-collector', defaultBranch: 'main' };
+  const openPrs = [
+    {
+      number: 9,
+      title: 'feat(doctor): version',
+      html_url: 'https://github.com/qiezixin-peng/fanqie-collector/pull/9',
+      head: { ref: 'ai/issue-8' },
+      base: { ref: 'main' },
+      body: 'Closes #8\n- **① 需求细化**：doctor 输出加版本',
+      updated_at: '2026-12-02T05:00:00Z',
+    },
+  ];
+
+  try {
+    const stackRec = { id: 'r1', repo: repoCfg.repo, rawIdea: '补 doctor 测例', branchMode: 'auto', stage: 'queued' };
+    const stackRes = await runBranchRouteRelay({
+      config: cfg,
+      repoCfg,
+      dirs,
+      ideaStorePath: ideasPath,
+      ideaRecord: stackRec,
+      fetchPrsFn: async () => openPrs,
+      runCommandFn: () => ({ ok: false, stdout: '', stderr: '' }),
+      decideRouteFn: async () => ({
+        ok: true,
+        action: 'stack',
+        targetBranch: 'ai/issue-8',
+        confidence: 'high',
+        reason: '与 PR #9 同一模块',
+        providerLabel: 'FreeLLMAPI',
+      }),
+    });
+    assert.equal(stackRes.ok, true);
+    assert.equal(stackRec.branchMode, 'stack');
+    assert.equal(stackRec.targetBranch, 'ai/issue-8');
+    assert.equal(stackRec.branchDecisionResolved, true);
+
+    const askRec = { id: 'r2', repo: repoCfg.repo, rawIdea: '模糊改造', branchMode: 'auto', stage: 'queued' };
+    const askRes = await runBranchRouteRelay({
+      config: cfg,
+      repoCfg,
+      dirs,
+      ideaStorePath: ideasPath,
+      ideaRecord: askRec,
+      fetchPrsFn: async () => openPrs,
+      runCommandFn: () => ({ ok: false, stdout: '', stderr: '' }),
+      decideRouteFn: async () => ({
+        ok: true,
+        action: 'ask',
+        targetBranch: null,
+        confidence: 'low',
+        reason: '边界不太明确',
+        question: '请选择新开还是叠加到 PR #9？',
+        providerLabel: 'FreeLLMAPI',
+      }),
+    });
+    assert.equal(askRes.ok, false);
+    assert.equal(askRec.stage, 'blocked');
+    assert.equal(askRec.branchDecisionResolved, false);
+    assert.equal(askRec.routeCandidates.length, 1);
+    assert.equal(askRec.routeCandidates[0].branch, 'ai/issue-8');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

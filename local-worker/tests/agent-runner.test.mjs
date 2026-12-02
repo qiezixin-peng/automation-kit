@@ -49,6 +49,7 @@ test('resolveRoleProvider enforces critical roles on active subscription and res
   assert.equal(resolveRoleProvider(cfg, 'developer').providerId, 'codex');
   assert.equal(resolveRoleProvider(cfg, 'spec_reviewer').providerId, 'codex');
   assert.equal(resolveRoleProvider(cfg, 'code_review_high').providerId, 'codex');
+  assert.equal(resolveRoleProvider(cfg, 'branch_router').providerId, 'freellmapi');
   assert.equal(resolveRoleProvider(cfg, 'idea_refiner').providerId, 'freellmapi');
   assert.equal(resolveRoleProvider(cfg, 'code_review_low').providerId, 'freellmapi');
   assert.equal(resolveRoleProvider(cfg, 'issue_plan_p2').providerId, 'freellmapi');

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 export const DEFAULT_ROLE_ROUTING = Object.freeze({
+  branch_router: 'freellmapi',
   idea_refiner: 'freellmapi',
   spec_reviewer: 'subscription',
   developer: 'subscription',
@@ -16,6 +17,7 @@ export const DEFAULT_ROLE_ROUTING = Object.freeze({
 });
 
 export const ROLE_LABELS = Object.freeze({
+  branch_router: 'AI 0 · 分叉归属路由 (判断叠加/新开)',
   idea_refiner: 'AI 1 · 需求细化',
   spec_reviewer: 'AI 2 · 方案评审 (关键)',
   developer: 'AI 3 · 核心开发/自愈 (关键)',

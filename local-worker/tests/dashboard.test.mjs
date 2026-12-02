@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -92,11 +93,13 @@ test('createDashboardServer serves HTML, health, and enforces CSRF token on POST
     'utf8',
   );
   const testDir = path.dirname(fileURLToPath(import.meta.url));
-  const uiPath = path.join(testDir, '..', 'dashboard-ui.html');
+  const uiPath = path.join(testDir, '..', 'ui', 'index.html');
+  const uiAssetsDir = path.join(testDir, '..', 'ui');
 
   const { server, csrfToken } = createDashboardServer({
     configPath: cfgPath,
     uiHtmlPath: uiPath,
+    uiAssetsDir,
   });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -114,6 +117,29 @@ test('createDashboardServer serves HTML, health, and enforces CSRF token on POST
     const htmlText = await htmlRes.text();
     assert.match(htmlText, /个人研发与运维总控台/);
     assert.ok(htmlText.includes(csrfToken));
+
+    const cssRes = await fetch(`${baseUrl}/assets/styles.css`);
+    assert.equal(cssRes.status, 200);
+    assert.match(cssRes.headers.get('content-type') || '', /text\/css/);
+
+    const jsRes = await fetch(`${baseUrl}/assets/app.js`);
+    assert.equal(jsRes.status, 200);
+    assert.match(jsRes.headers.get('content-type') || '', /javascript/);
+
+    const unsupportedExt = await fetch(`${baseUrl}/assets/secret.json`);
+    assert.equal(unsupportedExt.status, 403);
+
+    const backslashTraversal = await fetch(`${baseUrl}/assets/..%5Capp.js`);
+    assert.equal(backslashTraversal.status, 403);
+
+    const normalizedEscape = await new Promise((resolve, reject) => {
+      const req = http.get(`http://127.0.0.1:${port}/assets/%2e%2e/dashboard-server.mjs`, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on('error', reject);
+    });
+    assert.equal(normalizedEscape.status ?? normalizedEscape, 404);
 
     const blockedPost = await fetch(`${baseUrl}/api/actions/sync-board`, { method: 'POST' });
     assert.equal(blockedPost.status, 403);
@@ -152,10 +178,21 @@ test('validateIdeaSubmission and validateIdeaReply sanitize inputs against confi
   const okSub = validateIdeaSubmission({ idea: '给番茄加版本字段' }, cfg);
   assert.equal(okSub.ok, true);
   assert.equal(okSub.value.repoCfg.repo, 'qiezixin-peng/fanqie-collector');
+  assert.equal(okSub.value.branchMode, 'auto');
 
   assert.equal(validateIdeaSubmission({ idea: '' }, cfg).ok, false);
   assert.equal(validateIdeaReply({ reply: '选方案 A' }).ok, true);
   assert.equal(validateIdeaReply({ reply: '' }).ok, false);
+  const routeNew = validateIdeaReply({ branchMode: 'new' });
+  assert.equal(routeNew.ok, true);
+  assert.equal(routeNew.value.branchMode, 'new');
+  assert.match(routeNew.value.reply, /新开独立分叉/);
+
+  const routeStack = validateIdeaReply({ branchMode: 'stack', targetBranch: 'ai/issue-8' });
+  assert.equal(routeStack.ok, true);
+  assert.equal(routeStack.value.targetBranch, 'ai/issue-8');
+
+  assert.equal(validateIdeaReply({ branchMode: 'stack', targetBranch: 'main' }).ok, false);
 });
 
 test('validateModelSettingsUpdate and /api/settings/* enforce CSRF, SSRF protection, masked secrets, and live probe', async () => {
@@ -193,11 +230,13 @@ test('validateModelSettingsUpdate and /api/settings/* enforce CSRF, SSRF protect
   const cfgPath = path.join(tmp, 'repos.json');
   fs.writeFileSync(cfgPath, JSON.stringify(baseCfg, null, 2), 'utf8');
   const testDir = path.dirname(fileURLToPath(import.meta.url));
-  const uiPath = path.join(testDir, '..', 'dashboard-ui.html');
+  const uiPath = path.join(testDir, '..', 'ui', 'index.html');
+  const uiAssetsDir = path.join(testDir, '..', 'ui');
 
   const { server, csrfToken, buildOverview } = createDashboardServer({
     configPath: cfgPath,
     uiHtmlPath: uiPath,
+    uiAssetsDir,
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const srvPort = server.address().port;
@@ -314,4 +353,128 @@ test('validateIdeaSubmission enforces explicit repo selection, fork branch stack
   assert.equal(validStack.ok, true);
   assert.equal(validStack.value.branchMode, 'stack');
   assert.equal(validStack.value.targetBranch, 'ai/issue-8');
+});
+
+test('/api/branch-detail and /api/ideas/route-preview enforce validation, CSRF, and return branch intel', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dash-intel-'));
+  const bareDir = path.join(tmpRoot, 'origin.git');
+  const localDir = path.join(tmpRoot, 'repo');
+  const cfgPath = path.join(tmpRoot, 'repos.json');
+  const git = (args, cwd = tmpRoot) => {
+    const res = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+  };
+
+  try {
+    git(['init', '--bare', bareDir]);
+    git(['clone', bareDir, localDir]);
+    git(['checkout', '-B', 'main'], localDir);
+    fs.writeFileSync(path.join(localDir, 'app.js'), 'export const x = 1;\n', 'utf8');
+    git(['add', 'app.js'], localDir);
+    git(['-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-m', 'init'], localDir);
+    git(['push', '-u', 'origin', 'main'], localDir);
+
+    git(['checkout', '-b', 'ai/issue-10'], localDir);
+    fs.writeFileSync(path.join(localDir, 'app.js'), 'export const x = 2;\n', 'utf8');
+    git(['add', 'app.js'], localDir);
+    git(['-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-m', 'feat: bump x'], localDir);
+    git(['push', '-u', 'origin', 'ai/issue-10'], localDir);
+    git(['checkout', 'main'], localDir);
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        allowedActor: 'qiezixin-peng',
+        repos: [
+          {
+            repo: 'qiezixin-peng/demo-app',
+            localPath: localDir,
+            defaultBranch: 'main',
+            modes: ['plan', 'implement'],
+            enabled: true,
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const testDir = path.dirname(fileURLToPath(import.meta.url));
+    const { server, csrfToken } = createDashboardServer({
+      configPath: cfgPath,
+      uiHtmlPath: path.join(testDir, '..', 'ui', 'index.html'),
+      uiAssetsDir: path.join(testDir, '..', 'ui'),
+      ghApiFn: async (endpoint) => {
+        if (endpoint.includes('/pulls?')) {
+          return [
+            {
+              number: 11,
+              title: 'feat: bump x',
+              html_url: 'https://github.com/qiezixin-peng/demo-app/pull/11',
+              head: { ref: 'ai/issue-10' },
+              base: { ref: 'main' },
+              body: 'Closes #10',
+              updated_at: '2026-12-02T05:00:00Z',
+              user: { login: 'qiezixin-peng' },
+            },
+          ];
+        }
+        return [];
+      },
+      decideBranchRouteFn: async ({ rawIdea, workstreams }) => ({
+        ok: true,
+        action: 'stack',
+        targetBranch: workstreams[0]?.branch || null,
+        confidence: 'high',
+        reason: `需求“${rawIdea}”与 PR #11 都改动了 app.js`,
+        alternatives: [],
+        question: '',
+        routedBy: 'ai',
+        providerLabel: 'FreeLLMAPI',
+      }),
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const badBranch = await fetch(`${baseUrl}/api/branch-detail?repo=qiezixin-peng/demo-app&branch=main`);
+      assert.equal(badBranch.status, 400);
+
+      const unknownRepo = await fetch(`${baseUrl}/api/branch-detail?repo=qiezixin-peng/none&branch=ai/issue-10`);
+      assert.equal(unknownRepo.status, 404);
+
+      const detailRes = await fetch(`${baseUrl}/api/branch-detail?repo=demo-app&branch=ai/issue-10`);
+      assert.equal(detailRes.status, 200);
+      const detailBody = await detailRes.json();
+      assert.equal(detailBody.ok, true);
+      assert.equal(detailBody.detail.shortName, 'demo-app');
+      assert.equal(detailBody.detail.commits[0].subject, 'feat: bump x');
+      assert.equal(detailBody.detail.totalAdded, 1);
+      assert.equal(detailBody.detail.totalDeleted, 1);
+      assert.match(detailBody.detail.diffText, /\+export const x = 2;/);
+
+      const noCsrf = await fetch(`${baseUrl}/api/ideas/route-preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repo: 'qiezixin-peng/demo-app', idea: '继续改 x' }),
+      });
+      assert.equal(noCsrf.status, 403);
+
+      const previewRes = await fetch(`${baseUrl}/api/ideas/route-preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Dashboard-Token': csrfToken },
+        body: JSON.stringify({ repo: 'qiezixin-peng/demo-app', idea: '继续改 x' }),
+      });
+      assert.equal(previewRes.status, 200);
+      const previewBody = await previewRes.json();
+      assert.equal(previewBody.decision.action, 'stack');
+      assert.equal(previewBody.decision.targetBranch, 'ai/issue-10');
+      assert.equal(previewBody.workstreams.length, 1);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

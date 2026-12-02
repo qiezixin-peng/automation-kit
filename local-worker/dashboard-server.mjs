@@ -3,10 +3,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { isPidAlive, isSafeTargetBranchName } from './antigravity-worker.mjs';
+import { isSafeTargetBranchName } from './antigravity-worker.mjs';
 import {
   DEFAULT_ROLE_ROUTING,
   isLoopbackHttpUrl,
@@ -15,78 +15,38 @@ import {
   resolveProviderApiKey,
   sanitizeModelRoutingForUi,
 } from './agent-runner.mjs';
+import {
+  buildWorkstreamsForRepo,
+  decideBranchRoute,
+  extractLinkedIssues,
+  extractPrSummary,
+} from './branch-intelligence.mjs';
 import { loadIdeasStore, resolveTargetRepo, upsertIdeaRecord } from './idea-pipeline.mjs';
-import { deriveProjectStatus } from './project-sync.mjs';
+import {
+  collectBranchDetail,
+  collectRepoSnapshot,
+  ghApiJsonOrNull,
+  groupKanbanItems,
+  isDependabotAuthor,
+  mapConcurrent,
+  normalizeKanbanCard,
+  parseRecentLogs,
+  queryWindowsScheduledTask,
+  readWorkerLockStatus,
+} from './repo-snapshot.mjs';
+
+export { groupKanbanItems, isDependabotAuthor, parseRecentLogs };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const CACHE_TTL_MS = 60_000;
 const MAX_JOB_OUTPUT_CHARS = 65_536;
-
-/**
- * Return true when a PR author belongs to Dependabot automation.
- */
-export function isDependabotAuthor(login) {
-  return String(login || '').toLowerCase().includes('dependabot');
-}
-
-/**
- * Read and return up to `limit` newest JSONL log entries from worker log files.
- */
-export function parseRecentLogs(logsDir, limit = 30) {
-  if (!logsDir || !fs.existsSync(logsDir)) {
-    return [];
-  }
-  const files = fs
-    .readdirSync(logsDir)
-    .filter((f) => /^worker-\d{8}\.jsonl$/.test(f))
-    .sort()
-    .reverse();
-
-  const entries = [];
-  for (const name of files) {
-    const raw = fs.readFileSync(path.join(logsDir, name), 'utf8');
-    const lines = raw.split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      try {
-        entries.push(JSON.parse(line));
-      } catch {
-        // Ignore truncated or invalid lines.
-      }
-      if (entries.length >= limit) {
-        return entries;
-      }
-    }
-  }
-  return entries;
-}
-
-/**
- * Group normalized Issues and PRs into the 5 Kanban columns matching Project #1.
- */
-export function groupKanbanItems(items = []) {
-  const columns = {
-    todo: [],
-    in_progress: [],
-    waiting_review: [],
-    blocked: [],
-    done_recent: [],
-  };
-  for (const item of items) {
-    const status = item.statusName || deriveProjectStatus(item);
-    if (status === 'Done') columns.done_recent.push(item);
-    else if (status === 'Blocked') columns.blocked.push(item);
-    else if (status === 'In Progress') columns.in_progress.push(item);
-    else if (status === 'Waiting Review') columns.waiting_review.push(item);
-    else columns.todo.push(item);
-  }
-  const byTimeDesc = (a, b) => (Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0);
-  columns.done_recent = columns.done_recent.sort(byTimeDesc).slice(0, 12);
-  return columns;
-}
+const ASSET_MIME_TYPES = Object.freeze({
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+});
 
 /**
  * Validate and sanitize a `POST /api/actions/run-worker` payload against `repos.local.json`.
@@ -124,7 +84,7 @@ export function validateActionRequest(body, config) {
 }
 
 /**
- * Validate a natural-language idea submission payload and resolve target repo.
+ * Validate a natural-language idea submission payload and resolve target repo & branch strategy.
  */
 export function validateIdeaSubmission(body, config) {
   const payload = body && typeof body === 'object' ? body : {};
@@ -144,8 +104,8 @@ export function validateIdeaSubmission(body, config) {
     return { ok: false, error: target.error, candidates: target.candidates || [] };
   }
 
-  const branchMode = String(payload.branchMode || 'new').trim().toLowerCase();
-  if (branchMode !== 'new' && branchMode !== 'stack') {
+  const branchMode = String(payload.branchMode || 'auto').trim().toLowerCase();
+  if (!['auto', 'new', 'stack'].includes(branchMode)) {
     return { ok: false, error: `无效的分叉模式: ${branchMode}` };
   }
   let targetBranch = null;
@@ -161,18 +121,40 @@ export function validateIdeaSubmission(body, config) {
 }
 
 /**
- * Validate a human clarification reply for a blocked idea.
+ * Validate a human clarification or 1-click branch routing reply for a blocked idea.
  */
-export function validateIdeaReply(body) {
+export function validateIdeaReply(body, defaultBranch = 'main') {
   const payload = body && typeof body === 'object' ? body : {};
-  const reply = String(payload.reply || '').trim();
+  let reply = String(payload.reply || '').trim();
+  const rawMode = payload.branchMode ? String(payload.branchMode).trim().toLowerCase() : '';
+
+  let branchMode = null;
+  let targetBranch = null;
+  if (rawMode) {
+    if (rawMode !== 'new' && rawMode !== 'stack') {
+      return { ok: false, error: `无效的分叉决策模式: ${rawMode}` };
+    }
+    branchMode = rawMode;
+    if (branchMode === 'stack') {
+      targetBranch = String(payload.targetBranch || '').trim();
+      if (!isSafeTargetBranchName(targetBranch, defaultBranch)) {
+        return { ok: false, error: '叠加分叉决策必须选择非主线安全分支（禁止 main / master）。' };
+      }
+      if (!reply) {
+        reply = `确定叠加到已有分叉 ${targetBranch} 继续开发`;
+      }
+    } else if (!reply) {
+      reply = '确定从 main 新开独立分叉开发';
+    }
+  }
+
   if (!reply) {
     return { ok: false, error: '回复内容不能为空。' };
   }
   if (reply.length > 4000) {
     return { ok: false, error: '回复内容请控制在 4000 字符以内。' };
   }
-  return { ok: true, value: { reply } };
+  return { ok: true, value: { reply, branchMode, targetBranch } };
 }
 
 /**
@@ -256,210 +238,6 @@ export function validateModelSettingsUpdate(body, config) {
   return { ok: true, value: result };
 }
 
-function execAsync(bin, args = [], { cwd = process.cwd(), timeoutMs = 20000 } = {}) {
-  return new Promise((resolve) => {
-    const isWin = process.platform === 'win32';
-    const lowerBin = String(bin).toLowerCase();
-    const useCmd = isWin && (lowerBin.endsWith('.cmd') || lowerBin.endsWith('.bat'));
-    const execBin = useCmd ? (process.env.ComSpec || 'cmd.exe') : bin;
-    const execArgs = useCmd ? ['/d', '/c', bin, ...args] : args;
-
-    execFile(
-      execBin,
-      execArgs,
-      { cwd, timeout: timeoutMs, windowsHide: true, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        resolve({
-          ok: !err,
-          stdout: stdout || '',
-          stderr: stderr || '',
-          error: err ? err.message : null,
-        });
-      },
-    );
-  });
-}
-
-async function ghApiJsonOrNull(endpoint) {
-  const res = await execAsync('gh', ['api', endpoint], { timeoutMs: 20000 });
-  if (!res.ok) return null;
-  try {
-    return JSON.parse(res.stdout || 'null');
-  } catch {
-    return null;
-  }
-}
-
-async function mapConcurrent(items, concurrency, workerFn) {
-  const results = new Array(items.length);
-  let cursor = 0;
-  async function runner() {
-    while (cursor < items.length) {
-      const idx = cursor;
-      cursor += 1;
-      results[idx] = await workerFn(items[idx], idx);
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => runner()));
-  return results;
-}
-
-async function collectRepoSnapshot(repoCfg) {
-  const repo = repoCfg.repo;
-  const branch = repoCfg.defaultBranch || 'main';
-  const localExists = Boolean(repoCfg.localPath && fs.existsSync(repoCfg.localPath));
-
-  const [gitBranchRes, gitStatusRes, ciData, healthData, openIssuesData, closedIssuesData, openPrsData] =
-    await Promise.all([
-      localExists
-        ? execAsync('git', ['-C', repoCfg.localPath, 'rev-parse', '--abbrev-ref', 'HEAD'], { timeoutMs: 8000 })
-        : Promise.resolve({ ok: false, stdout: '' }),
-      localExists
-        ? execAsync('git', ['-C', repoCfg.localPath, 'status', '--short'], { timeoutMs: 8000 })
-        : Promise.resolve({ ok: false, stdout: '' }),
-      ghApiJsonOrNull(`repos/${repo}/actions/workflows/ci.yml/runs?branch=${encodeURIComponent(branch)}&per_page=1`),
-      ghApiJsonOrNull(`repos/${repo}/actions/workflows/scheduled-health.yml/runs?per_page=1`),
-      ghApiJsonOrNull(`repos/${repo}/issues?state=open&per_page=50`),
-      ghApiJsonOrNull(`repos/${repo}/issues?state=closed&per_page=5`),
-      ghApiJsonOrNull(`repos/${repo}/pulls?state=open&per_page=50`),
-    ]);
-
-  const ciRun = ciData?.workflow_runs?.[0] || null;
-  const healthRun = healthData?.workflow_runs?.[0] || null;
-  const openIssues = (Array.isArray(openIssuesData) ? openIssuesData : []).filter((i) => !i.pull_request);
-  const closedIssues = (Array.isArray(closedIssuesData) ? closedIssuesData : []).filter((i) => !i.pull_request);
-  const allOpenPrs = Array.isArray(openPrsData) ? openPrsData : [];
-
-  const reviewPrs = [];
-  const dependabotPrs = [];
-  for (const pr of allOpenPrs) {
-    if (isDependabotAuthor(pr.user?.login)) dependabotPrs.push(pr);
-    else reviewPrs.push(pr);
-  }
-
-  const dirtyLines = gitStatusRes.ok
-    ? gitStatusRes.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0)
-    : [];
-
-  return {
-    repo,
-    shortName: repo.split('/').pop(),
-    stage: repoCfg.stage || 'maintenance',
-    enabled: repoCfg.enabled !== false,
-    readOnly: Boolean(repoCfg.readOnly),
-    dashboardOnly: Boolean(repoCfg.dashboardOnly),
-    canDevelop: Boolean(
-      repoCfg.enabled !== false &&
-        !repoCfg.dashboardOnly &&
-        !repoCfg.readOnly &&
-        (!Array.isArray(repoCfg.modes) || repoCfg.modes.includes('implement')),
-    ),
-    defaultBranch: branch,
-    local: {
-      exists: localExists,
-      path: repoCfg.localPath || '',
-      branch: gitBranchRes.ok ? gitBranchRes.stdout.trim() : null,
-      dirtyCount: dirtyLines.length,
-    },
-    ci: ciRun
-      ? {
-          status: ciRun.status,
-          conclusion: ciRun.conclusion,
-          url: ciRun.html_url,
-          updatedAt: ciRun.updated_at,
-        }
-      : null,
-    health: healthRun
-      ? {
-          status: healthRun.status,
-          conclusion: healthRun.conclusion,
-          url: healthRun.html_url,
-          updatedAt: healthRun.updated_at,
-        }
-      : null,
-    opsAlertCount: openIssues.filter((i) => (i.labels || []).some((l) => l.name === 'type:ops')).length,
-    openIssuesCount: openIssues.length,
-    reviewPrsCount: reviewPrs.length,
-    dependabotPrsCount: dependabotPrs.length,
-    openPrs: reviewPrs.map((pr) => ({
-      number: pr.number,
-      title: pr.title,
-      url: pr.html_url,
-      headBranch: pr.head?.ref || '',
-      baseBranch: pr.base?.ref || branch,
-      isDraft: Boolean(pr.draft),
-      updatedAt: pr.updated_at || '',
-    })),
-    raw: { openIssues, closedIssues, reviewPrs, dependabotPrs },
-  };
-}
-
-async function queryWindowsScheduledTask() {
-  if (process.platform !== 'win32') {
-    return { supported: false, exists: false, state: 'Unsupported' };
-  }
-  const psScript = `
-    $t = Get-ScheduledTask -TaskName 'Antigravity-GitHub-Issue-Worker' -ErrorAction SilentlyContinue
-    if (-not $t) { @{ exists = $false } | ConvertTo-Json -Compress; exit 0 }
-    $info = Get-ScheduledTaskInfo -TaskName 'Antigravity-GitHub-Issue-Worker' -ErrorAction SilentlyContinue
-    @{
-      exists = $true
-      state = [string]$t.State
-      lastRunTime = if ($info -and $info.LastRunTime -gt [datetime]'2000-01-01') { $info.LastRunTime.ToString('o') } else { $null }
-      nextRunTime = if ($info -and $info.NextRunTime -gt [datetime]'2000-01-01') { $info.NextRunTime.ToString('o') } else { $null }
-      lastTaskResult = if ($info) { $info.LastTaskResult } else { $null }
-    } | ConvertTo-Json -Compress
-  `;
-  const res = await execAsync('powershell.exe', ['-NoProfile', '-Command', psScript], { timeoutMs: 8000 });
-  if (!res.ok) {
-    return { supported: true, exists: false, state: 'Unknown', error: res.error };
-  }
-  try {
-    return { supported: true, ...JSON.parse(res.stdout.trim()) };
-  } catch {
-    return { supported: true, exists: false, state: 'ParseError' };
-  }
-}
-
-function readWorkerLockStatus(lockPath) {
-  if (!fs.existsSync(lockPath)) {
-    return { active: false, pid: null, startedAt: null };
-  }
-  try {
-    const info = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    const alive = Number.isInteger(info?.pid) && isPidAlive(info.pid);
-    return { active: alive, pid: info?.pid || null, startedAt: info?.startedAt || null };
-  } catch {
-    return { active: false, pid: null, startedAt: null };
-  }
-}
-
-function normalizeKanbanCard(repoSnap, obj, kind) {
-  const labels = (obj.labels || []).map((l) => l.name);
-  const statusName = deriveProjectStatus({
-    state: obj.state,
-    labels,
-    isPullRequest: kind === 'pr',
-    isDraft: Boolean(obj.draft),
-  });
-  return {
-    kind,
-    repo: repoSnap.repo,
-    shortRepo: repoSnap.repo.split('/').pop(),
-    stage: repoSnap.stage,
-    number: obj.number,
-    title: obj.title,
-    url: obj.html_url,
-    labels,
-    statusName,
-    author: obj.user?.login || 'unknown',
-    isDraft: Boolean(obj.draft),
-    headBranch: obj.head?.ref || null,
-    baseBranch: obj.base?.ref || null,
-    updatedAt: obj.closed_at || obj.updated_at || obj.created_at || '',
-  };
-}
-
 function isLoopbackHost(hostHeader) {
   if (!hostHeader) return true;
   const hostOnly = String(hostHeader).split(':')[0].trim().toLowerCase();
@@ -513,21 +291,61 @@ function readJsonBody(req, limitBytes = 32_768) {
   });
 }
 
+function serveStaticUiAsset(res, uiAssetsDir, rawRelPath) {
+  let relName = '';
+  try {
+    relName = decodeURIComponent(rawRelPath || '').replace(/^\/+/, '');
+  } catch {
+    sendJson(res, 400, { error: 'Invalid asset path' });
+    return;
+  }
+  if (!relName || relName.includes('\0') || relName.includes('\\') || relName.split('/').includes('..')) {
+    sendJson(res, 403, { error: 'Forbidden asset path' });
+    return;
+  }
+  const baseDir = path.resolve(uiAssetsDir);
+  const resolved = path.resolve(baseDir, relName);
+  if (resolved !== baseDir && !resolved.startsWith(`${baseDir}${path.sep}`)) {
+    sendJson(res, 403, { error: 'Forbidden asset traversal' });
+    return;
+  }
+  const ext = path.extname(resolved).toLowerCase();
+  const mime = ASSET_MIME_TYPES[ext];
+  if (!mime) {
+    sendJson(res, 403, { error: 'Unsupported asset extension' });
+    return;
+  }
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    sendJson(res, 404, { error: 'Asset not found' });
+    return;
+  }
+  res.writeHead(200, {
+    'Content-Type': mime,
+    'Cache-Control': 'no-store',
+  });
+  res.end(fs.readFileSync(resolved));
+}
+
 /**
- * Create the local 127.0.0.1 Web dashboard server with CSRF-protected trigger endpoints.
+ * Create the local 127.0.0.1 Web dashboard server with modular UI, branch introspection,
+ * AI 0 route-preview, and CSRF-protected trigger endpoints.
  */
 export function createDashboardServer({
   configPath = path.join(__dirname, 'repos.local.json'),
   csrfToken = crypto.randomBytes(32).toString('hex'),
-  uiHtmlPath = path.join(__dirname, 'dashboard-ui.html'),
+  uiHtmlPath = path.join(__dirname, 'ui', 'index.html'),
+  uiAssetsDir = path.join(__dirname, 'ui'),
   workerScriptPath = path.join(__dirname, 'antigravity-worker.mjs'),
   syncScriptPath = path.join(__dirname, 'project-sync.mjs'),
   ideaPipelineScriptPath = path.join(__dirname, 'idea-pipeline.mjs'),
+  decideBranchRouteFn = decideBranchRoute,
+  ghApiFn = ghApiJsonOrNull,
 } = {}) {
   const stateDir = path.join(path.dirname(workerScriptPath), '.state');
   const logsDir = path.join(stateDir, 'logs');
   const lockPath = path.join(stateDir, 'worker.lock');
   const ideasPath = path.join(stateDir, 'ideas.json');
+  const briefsDir = path.join(stateDir, 'briefs');
   const tmpDir = path.join(stateDir, 'tmp');
   const startedAt = new Date().toISOString();
 
@@ -539,6 +357,41 @@ export function createDashboardServer({
       throw new Error(`Config file not found: ${configPath}`);
     }
     return JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  }
+
+  async function resolveRepoOpenPrsAndWorkstreams(repoCfg, ideas) {
+    const cachedRepo =
+      overviewCache.data && Date.now() - overviewCache.ts < CACHE_TTL_MS
+        ? (overviewCache.data.repos || []).find((r) => r.repo === repoCfg.repo)
+        : null;
+    if (cachedRepo) {
+      return {
+        openPrs: cachedRepo.openPrs || [],
+        workstreams: cachedRepo.workstreams || [],
+      };
+    }
+
+    const prsData = await ghApiFn(`repos/${repoCfg.repo}/pulls?state=open&per_page=50`);
+    const reviewPrs = (Array.isArray(prsData) ? prsData : []).filter((p) => !isDependabotAuthor(p.user?.login));
+    const defaultBranch = repoCfg.defaultBranch || 'main';
+    const openPrs = reviewPrs.map((pr) => ({
+      number: pr.number,
+      title: pr.title,
+      url: pr.html_url,
+      headBranch: pr.head?.ref || '',
+      baseBranch: pr.base?.ref || defaultBranch,
+      isDraft: Boolean(pr.draft),
+      updatedAt: pr.updated_at || '',
+      summary: extractPrSummary(pr.body, pr.title),
+      linkedIssues: extractLinkedIssues(pr.body),
+    }));
+    const workstreams = buildWorkstreamsForRepo({
+      repoCfg,
+      openPrs: reviewPrs,
+      ideas,
+      includeUnmergedWithoutPr: true,
+    });
+    return { openPrs, workstreams };
   }
 
   async function buildOverview(forceRefresh = false) {
@@ -556,9 +409,10 @@ export function createDashboardServer({
       const norm = normalizeProvidersConfig(config);
       const flCfg = norm.providers.freellmapi || {};
       const flKey = resolveProviderApiKey(flCfg);
+      const ideas = loadIdeasStore(ideasPath);
       const [scheduler, repoResults, freeLlmApiHealth] = await Promise.all([
         queryWindowsScheduledTask(),
-        mapConcurrent(config.repos || [], 5, collectRepoSnapshot),
+        mapConcurrent(config.repos || [], 5, (repoCfg) => collectRepoSnapshot(repoCfg, ideas)),
         isLoopbackHttpUrl(flCfg.baseUrl || '')
           ? probeOpenAiEndpoint({ baseUrl: flCfg.baseUrl, apiKey: flKey, timeoutMs: 1200 })
           : Promise.resolve({ reachable: false, serverUp: false, authOk: false, modelCount: 0, error: 'Invalid URL' }),
@@ -595,7 +449,7 @@ export function createDashboardServer({
         scheduler,
         workerLock: readWorkerLockStatus(lockPath),
         recentRuns: parseRecentLogs(logsDir, 30),
-        ideas: loadIdeasStore(ideasPath),
+        ideas,
         modelRouting: sanitizeModelRoutingForUi(config),
         freeLlmApiHealth,
         repos,
@@ -683,10 +537,47 @@ export function createDashboardServer({
         return;
       }
 
+      if (req.method === 'GET' && pathname.startsWith('/assets/')) {
+        serveStaticUiAsset(res, uiAssetsDir, pathname.slice('/assets/'.length));
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/overview') {
         const forceRefresh = reqUrl.searchParams.get('refresh') === '1';
         const data = await buildOverview(forceRefresh);
         sendJson(res, 200, data);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/branch-detail') {
+        const repoParam = String(reqUrl.searchParams.get('repo') || '').trim();
+        const branchParam = String(reqUrl.searchParams.get('branch') || '').trim();
+        const config = loadConfig();
+        const repoCfg = (config.repos || []).find(
+          (r) =>
+            r.repo.toLowerCase() === repoParam.toLowerCase() ||
+            r.repo.split('/').pop().toLowerCase() === repoParam.toLowerCase(),
+        );
+        if (!repoCfg) {
+          sendJson(res, 404, { error: `未找到仓库配置: ${repoParam}` });
+          return;
+        }
+        if (!isSafeTargetBranchName(branchParam, repoCfg.defaultBranch || 'main')) {
+          sendJson(res, 400, { error: `不允许查看受保护主线或非法分支: ${branchParam || '(empty)'}` });
+          return;
+        }
+        const ideas = loadIdeasStore(ideasPath);
+        const { openPrs, workstreams } = await resolveRepoOpenPrsAndWorkstreams(repoCfg, ideas);
+        const openPr = openPrs.find((p) => p.headBranch === branchParam) || null;
+        const detail = await collectBranchDetail({
+          repoCfg,
+          branchName: branchParam,
+          openPr,
+          siblingWorkstreams: workstreams,
+          ideas,
+          ghApiFn,
+        });
+        sendJson(res, 200, { ok: true, detail });
         return;
       }
 
@@ -792,6 +683,36 @@ export function createDashboardServer({
           return;
         }
 
+        if (pathname === '/api/ideas/route-preview') {
+          const body = await readJsonBody(req);
+          const config = loadConfig();
+          const check = validateIdeaSubmission(
+            { ...(body && typeof body === 'object' ? body : {}), requireExplicitRepo: true, branchMode: 'auto' },
+            config,
+          );
+          if (!check.ok) {
+            sendJson(res, 400, { error: check.error, candidates: check.candidates || [] });
+            return;
+          }
+          const ideas = loadIdeasStore(ideasPath);
+          const { workstreams } = await resolveRepoOpenPrsAndWorkstreams(check.value.repoCfg, ideas);
+          const decision = await decideBranchRouteFn({
+            config,
+            repoCfg: check.value.repoCfg,
+            rawIdea: check.value.idea,
+            workstreams,
+            dirs: { briefs: briefsDir },
+          });
+          sendJson(res, 200, {
+            ok: true,
+            repo: check.value.repoCfg.repo,
+            shortName: check.value.repoCfg.repo.split('/').pop(),
+            decision,
+            workstreams,
+          });
+          return;
+        }
+
         if (pathname === '/api/ideas') {
           if (activeJob && activeJob.status === 'running') {
             sendJson(res, 409, { error: '已有后台任务正在执行，请等待当前任务完成后再提交新想法。', activeJob });
@@ -805,6 +726,7 @@ export function createDashboardServer({
             return;
           }
 
+          const isAuto = check.value.branchMode === 'auto';
           const ideaRecord = {
             id: crypto.randomUUID(),
             repo: check.value.repoCfg.repo,
@@ -812,11 +734,14 @@ export function createDashboardServer({
             clarification: '',
             branchMode: check.value.branchMode,
             targetBranch: check.value.targetBranch,
+            branchDecision: null,
+            branchDecisionResolved: !isAuto,
+            routeCandidates: [],
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
             stage: 'queued',
-            currentStep: 1,
-            activeRole: '准备进入需求细化',
+            currentStep: isAuto ? 0 : 1,
+            activeRole: isAuto ? 'AI 0 · 智能判断分叉归属' : '准备进入需求细化',
             issueNumber: null,
             issueUrl: null,
             issueNodeId: null,
@@ -856,8 +781,10 @@ export function createDashboardServer({
             sendJson(res, 404, { error: `未找到想法记录: ${ideaId}` });
             return;
           }
+          const config = loadConfig();
+          const repoCfg = (config.repos || []).find((r) => r.repo === existing.repo);
           const body = await readJsonBody(req);
-          const check = validateIdeaReply(body);
+          const check = validateIdeaReply(body, repoCfg?.defaultBranch || 'main');
           if (!check.ok) {
             sendJson(res, 400, { error: check.error });
             return;
@@ -866,11 +793,19 @@ export function createDashboardServer({
           const replyFile = path.join(tmpDir, `reply-${ideaId}-${Date.now()}.txt`);
           fs.writeFileSync(replyFile, check.value.reply, 'utf8');
 
+          const cliArgs = ['--config', configPath, '--resume-id', ideaId, '--reply-file', replyFile];
+          if (check.value.branchMode) {
+            cliArgs.push('--branch-mode', check.value.branchMode);
+            if (check.value.targetBranch) {
+              cliArgs.push('--target-branch', check.value.targetBranch);
+            }
+          }
+
           const job = launchBackgroundJob(
             'idea-reply',
             `恢复接力 · ${existing.repo.split('/').pop()}`,
             ideaPipelineScriptPath,
-            ['--config', configPath, '--resume-id', ideaId, '--reply-file', replyFile],
+            cliArgs,
           );
           sendJson(res, 202, { ok: true, idea: existing, job });
           return;
