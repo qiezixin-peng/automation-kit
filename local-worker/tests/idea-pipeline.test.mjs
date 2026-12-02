@@ -6,6 +6,7 @@ import path from 'node:path';
 
 import {
   buildCodeReviewerBrief,
+  buildDeveloperBrief,
   buildRefinerBrief,
   buildSpecReviewerBrief,
   extractStructuredVerdict,
@@ -206,4 +207,35 @@ test('upsertIdeaRecord and loadIdeasStore persist ideas newest-first', () => {
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('buildRefinerBrief, buildSpecReviewerBrief, and buildDeveloperBrief include stacked fork-branch context when stacking', () => {
+  const refBrief = buildRefinerBrief({
+    repo: 'qiezixin-peng/fanqie-collector',
+    rawIdea: '在这个分叉补充测试',
+    worktreePath: 'D:\\wt\\fc',
+    stackedBranch: 'ai/issue-8',
+  });
+  assert.match(refBrief, /## Stacked Fork-Branch Context/);
+  assert.match(refBrief, /`ai\/issue-8`/);
+
+  const specBrief = buildSpecReviewerBrief({
+    repo: 'qiezixin-peng/fanqie-collector',
+    rawIdea: '补充测试',
+    spec: { title: 'test: expand coverage' },
+    worktreePath: 'D:\\wt\\fc',
+    stackedBranch: 'ai/issue-8',
+  });
+  assert.match(specBrief, /## Stacked Fork-Branch Context/);
+
+  const devBrief = buildDeveloperBrief({
+    repo: 'qiezixin-peng/fanqie-collector',
+    issueNumber: 12,
+    spec: { title: 't', problem: 'p', proposedSolution: 's', acceptanceCriteria: ['ok'] },
+    worktreePath: 'D:\\wt\\fc',
+    hasAeg: true,
+    stackedBranch: 'ai/issue-8',
+  });
+  assert.match(devBrief, /## Stacked Fork-Branch Context/);
+  assert.match(devBrief, /`ai\/issue-8`/);
 });

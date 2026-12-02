@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { isPidAlive } from './antigravity-worker.mjs';
+import { isPidAlive, isSafeTargetBranchName } from './antigravity-worker.mjs';
 import {
   DEFAULT_ROLE_ROUTING,
   isLoopbackHttpUrl,
@@ -136,11 +136,28 @@ export function validateIdeaSubmission(body, config) {
     return { ok: false, error: '单条想法描述请控制在 4000 字符以内。' };
   }
   const explicitRepo = payload.repo ? String(payload.repo).trim() : '';
+  if (payload.requireExplicitRepo === true && !explicitRepo) {
+    return { ok: false, error: '请先在左侧选择一个目标仓库，再输入想法。' };
+  }
   const target = resolveTargetRepo(idea, explicitRepo, config);
   if (!target.ok) {
     return { ok: false, error: target.error, candidates: target.candidates || [] };
   }
-  return { ok: true, value: { idea, repoCfg: target.repoCfg } };
+
+  const branchMode = String(payload.branchMode || 'new').trim().toLowerCase();
+  if (branchMode !== 'new' && branchMode !== 'stack') {
+    return { ok: false, error: `无效的分叉模式: ${branchMode}` };
+  }
+  let targetBranch = null;
+  if (branchMode === 'stack') {
+    targetBranch = String(payload.targetBranch || '').trim();
+    const defaultBranch = target.repoCfg.defaultBranch || 'main';
+    if (!isSafeTargetBranchName(targetBranch, defaultBranch)) {
+      return { ok: false, error: '叠加分叉模式必须选择已有的非主线分支（禁止 main / master）。' };
+    }
+  }
+
+  return { ok: true, value: { idea, repoCfg: target.repoCfg, branchMode, targetBranch } };
 }
 
 /**
@@ -326,10 +343,17 @@ async function collectRepoSnapshot(repoCfg) {
 
   return {
     repo,
+    shortName: repo.split('/').pop(),
     stage: repoCfg.stage || 'maintenance',
     enabled: repoCfg.enabled !== false,
     readOnly: Boolean(repoCfg.readOnly),
     dashboardOnly: Boolean(repoCfg.dashboardOnly),
+    canDevelop: Boolean(
+      repoCfg.enabled !== false &&
+        !repoCfg.dashboardOnly &&
+        !repoCfg.readOnly &&
+        (!Array.isArray(repoCfg.modes) || repoCfg.modes.includes('implement')),
+    ),
     defaultBranch: branch,
     local: {
       exists: localExists,
@@ -357,6 +381,15 @@ async function collectRepoSnapshot(repoCfg) {
     openIssuesCount: openIssues.length,
     reviewPrsCount: reviewPrs.length,
     dependabotPrsCount: dependabotPrs.length,
+    openPrs: reviewPrs.map((pr) => ({
+      number: pr.number,
+      title: pr.title,
+      url: pr.html_url,
+      headBranch: pr.head?.ref || '',
+      baseBranch: pr.base?.ref || branch,
+      isDraft: Boolean(pr.draft),
+      updatedAt: pr.updated_at || '',
+    })),
     raw: { openIssues, closedIssues, reviewPrs, dependabotPrs },
   };
 }
@@ -412,6 +445,7 @@ function normalizeKanbanCard(repoSnap, obj, kind) {
   return {
     kind,
     repo: repoSnap.repo,
+    shortRepo: repoSnap.repo.split('/').pop(),
     stage: repoSnap.stage,
     number: obj.number,
     title: obj.title,
@@ -420,6 +454,8 @@ function normalizeKanbanCard(repoSnap, obj, kind) {
     statusName,
     author: obj.user?.login || 'unknown',
     isDraft: Boolean(obj.draft),
+    headBranch: obj.head?.ref || null,
+    baseBranch: obj.base?.ref || null,
     updatedAt: obj.closed_at || obj.updated_at || obj.created_at || '',
   };
 }
@@ -774,6 +810,8 @@ export function createDashboardServer({
             repo: check.value.repoCfg.repo,
             rawIdea: check.value.idea,
             clarification: '',
+            branchMode: check.value.branchMode,
+            targetBranch: check.value.targetBranch,
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
             stage: 'queued',
@@ -784,7 +822,7 @@ export function createDashboardServer({
             issueNodeId: null,
             prNumber: null,
             prUrl: null,
-            branch: null,
+            branch: check.value.targetBranch,
             draft: false,
             spec: null,
             specReviewerNotes: null,

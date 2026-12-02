@@ -260,3 +260,58 @@ test('validateModelSettingsUpdate and /api/settings/* enforce CSRF, SSRF protect
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('validateIdeaSubmission enforces explicit repo selection, fork branch stacking rules, and rejects protected branches', () => {
+  const cfg = {
+    repos: [
+      {
+        repo: 'qiezixin-peng/fanqie-collector',
+        defaultBranch: 'main',
+        aliases: ['番茄'],
+        modes: ['plan', 'implement'],
+        enabled: true,
+      },
+    ],
+  };
+
+  const missingExplicit = validateIdeaSubmission({ idea: '加功能', requireExplicitRepo: true }, cfg);
+  assert.equal(missingExplicit.ok, false);
+  assert.match(missingExplicit.error, /先在左侧选择/);
+
+  const badMain = validateIdeaSubmission(
+    {
+      idea: '加功能',
+      repo: 'qiezixin-peng/fanqie-collector',
+      requireExplicitRepo: true,
+      branchMode: 'stack',
+      targetBranch: 'main',
+    },
+    cfg,
+  );
+  assert.equal(badMain.ok, false);
+
+  const badTraversal = validateIdeaSubmission(
+    {
+      idea: '加功能',
+      repo: 'qiezixin-peng/fanqie-collector',
+      branchMode: 'stack',
+      targetBranch: '../evil',
+    },
+    cfg,
+  );
+  assert.equal(badTraversal.ok, false);
+
+  const validStack = validateIdeaSubmission(
+    {
+      idea: '继续在这个分叉完善单测',
+      repo: 'qiezixin-peng/fanqie-collector',
+      requireExplicitRepo: true,
+      branchMode: 'stack',
+      targetBranch: 'ai/issue-8',
+    },
+    cfg,
+  );
+  assert.equal(validStack.ok, true);
+  assert.equal(validStack.value.branchMode, 'stack');
+  assert.equal(validStack.value.targetBranch, 'ai/issue-8');
+});

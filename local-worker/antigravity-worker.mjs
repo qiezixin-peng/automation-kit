@@ -718,7 +718,30 @@ export function cleanupBootstrapArtifacts(wtPath, bootstrapState) {
   }
 }
 
-export function setupWorktree(repoCfg, worktreesDir, issueNumber, mode) {
+/**
+ * Return true if `branchName` names a protected mainline branch (`main`, `master`, or `defaultBranch`).
+ */
+export function isProtectedBranchName(branchName, defaultBranch = 'main') {
+  const clean = String(branchName || '').trim().toLowerCase();
+  if (!clean) return true;
+  const def = String(defaultBranch || 'main').trim().toLowerCase();
+  return clean === 'main' || clean === 'master' || clean === def;
+}
+
+/**
+ * Validate that `branchName` is a safe, non-protected branch suitable for isolated or stacked fork development.
+ */
+export function isSafeTargetBranchName(branchName, defaultBranch = 'main') {
+  const raw = String(branchName || '').trim();
+  if (isProtectedBranchName(raw, defaultBranch)) return false;
+  if (!/^[a-zA-Z0-9._/-]{1,120}$/.test(raw)) return false;
+  if (raw.includes('..') || raw.startsWith('/') || raw.endsWith('/') || raw.startsWith('-') || raw.endsWith('-')) {
+    return false;
+  }
+  return true;
+}
+
+export function setupWorktree(repoCfg, worktreesDir, issueNumber, mode, { targetBranch = null } = {}) {
   const defaultBranch = repoCfg.defaultBranch || 'main';
   runCommand('git', ['-C', repoCfg.localPath, 'fetch', 'origin', '--prune'], { timeoutMs: 120000 });
   fs.mkdirSync(worktreesDir, { recursive: true });
@@ -727,9 +750,30 @@ export function setupWorktree(repoCfg, worktreesDir, issueNumber, mode) {
   const stamp = Date.now();
   const wtPath = path.join(worktreesDir, `${slug}-${stamp}`);
 
+  if (targetBranch) {
+    const cleanTarget = String(targetBranch).trim();
+    if (!isSafeTargetBranchName(cleanTarget, defaultBranch)) {
+      throw new Error(`安全拦截：不允许在受保护主线或非法分支 "${cleanTarget}" 上开发`);
+    }
+    const existsRes = runCommand(
+      'git',
+      ['-C', repoCfg.localPath, 'ls-remote', '--exit-code', '--heads', 'origin', cleanTarget],
+      { allowFailure: true },
+    );
+    if (!existsRes.ok) {
+      throw new Error(`远端分叉分支 origin/${cleanTarget} 不存在或已关闭，请新开独立分叉`);
+    }
+    if (mode === 'plan') {
+      runCommand('git', ['-C', repoCfg.localPath, 'worktree', 'add', '--detach', wtPath, `origin/${cleanTarget}`]);
+      return { wtPath, branchName: cleanTarget, defaultBranch, isStacked: true };
+    }
+    runCommand('git', ['-C', repoCfg.localPath, 'worktree', 'add', '-B', cleanTarget, wtPath, `origin/${cleanTarget}`]);
+    return { wtPath, branchName: cleanTarget, defaultBranch, isStacked: true };
+  }
+
   if (mode === 'plan') {
     runCommand('git', ['-C', repoCfg.localPath, 'worktree', 'add', '--detach', wtPath, `origin/${defaultBranch}`]);
-    return { wtPath, branchName: null, defaultBranch };
+    return { wtPath, branchName: null, defaultBranch, isStacked: false };
   }
 
   let branchName = `ai/issue-${issueNumber}`;
@@ -743,7 +787,7 @@ export function setupWorktree(repoCfg, worktreesDir, issueNumber, mode) {
   }
 
   runCommand('git', ['-C', repoCfg.localPath, 'worktree', 'add', '-B', branchName, wtPath, `origin/${defaultBranch}`]);
-  return { wtPath, branchName, defaultBranch };
+  return { wtPath, branchName, defaultBranch, isStacked: false };
 }
 
 export function teardownWorktree(repoCfg, wtPath, bootstrapState) {
@@ -1162,6 +1206,9 @@ async function handleImplementIssue(config, opts, item, dirs) {
       return { repo, issue: issue.number, action: 'implement', status: 'blocked', provider: agyRes.providerId, rounds: round };
     }
 
+    if (isProtectedBranchName(branchName, defaultBranch)) {
+      throw new Error(`安全拦截：严禁直接推送到受保护主线分支 ${branchName}`);
+    }
     runCommand('git', ['-C', wtPath, 'add', '-A']);
     const cleanTitle = String(issue.title || `Issue #${issue.number}`).replace(/[\r\n]+/g, ' ').trim();
     const commitMsg = `ai(issue-#${issue.number}): ${cleanTitle.slice(0, 72)}`;

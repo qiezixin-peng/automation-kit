@@ -4,17 +4,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { spawnSync } from 'node:child_process';
 import {
   acquireLock,
   buildPromptBrief,
   buildWorktreeSlug,
+  isProtectedBranchName,
+  isSafeTargetBranchName,
   isSensitivePath,
   isTransientAgyError,
   parseAegSummary,
   parseAgyJsonOutput,
   parseCliArgs,
   releaseLock,
+  setupWorktree,
   sortIssuesByPriority,
+  teardownWorktree,
   verifyLabelActor,
 } from '../antigravity-worker.mjs';
 
@@ -168,5 +173,66 @@ test('acquireLock reclaims stale PID lock and blocks active PID lock', () => {
     assert.equal(fs.existsSync(lockPath), false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('isProtectedBranchName, isSafeTargetBranchName, and setupWorktree block mainline stacking and check out existing fork branches', () => {
+  assert.equal(isProtectedBranchName('main'), true);
+  assert.equal(isProtectedBranchName('master'), true);
+  assert.equal(isProtectedBranchName('release', 'release'), true);
+  assert.equal(isProtectedBranchName(''), true);
+  assert.equal(isProtectedBranchName('ai/issue-8'), false);
+
+  assert.equal(isSafeTargetBranchName('ai/issue-8'), true);
+  assert.equal(isSafeTargetBranchName('main'), false);
+  assert.equal(isSafeTargetBranchName('foo..bar'), false);
+  assert.equal(isSafeTargetBranchName('-bad'), false);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wt-stack-'));
+  const bareDir = path.join(tmpRoot, 'origin.git');
+  const localDir = path.join(tmpRoot, 'repo');
+  const wtDir = path.join(tmpRoot, 'worktrees');
+  const runGit = (args, cwd = tmpRoot) => {
+    const res = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+
+  try {
+    runGit(['init', '--bare', bareDir]);
+    runGit(['clone', bareDir, localDir]);
+    runGit(['checkout', '-B', 'main'], localDir);
+    fs.writeFileSync(path.join(localDir, 'README.md'), 'init\n', 'utf8');
+    runGit(['add', 'README.md'], localDir);
+    runGit(['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init'], localDir);
+    runGit(['push', '-u', 'origin', 'main'], localDir);
+
+    runGit(['checkout', '-b', 'ai/issue-8'], localDir);
+    fs.writeFileSync(path.join(localDir, 'feature.txt'), 'v1\n', 'utf8');
+    runGit(['add', 'feature.txt'], localDir);
+    runGit(['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'feat'], localDir);
+    runGit(['push', '-u', 'origin', 'ai/issue-8'], localDir);
+    runGit(['checkout', 'main'], localDir);
+
+    const repoCfg = { repo: 'qiezixin-peng/demo', localPath: localDir, defaultBranch: 'main' };
+    assert.throws(
+      () => setupWorktree(repoCfg, wtDir, 99, 'implement', { targetBranch: 'main' }),
+      /受保护主线或非法分支/,
+    );
+    assert.throws(
+      () => setupWorktree(repoCfg, wtDir, 99, 'implement', { targetBranch: 'ai/missing' }),
+      /不存在或已关闭/,
+    );
+
+    const stacked = setupWorktree(repoCfg, wtDir, 99, 'implement', { targetBranch: 'ai/issue-8' });
+    try {
+      assert.equal(stacked.branchName, 'ai/issue-8');
+      assert.equal(stacked.isStacked, true);
+      assert.equal(fs.readFileSync(path.join(stacked.wtPath, 'feature.txt'), 'utf8').trim(), 'v1');
+    } finally {
+      teardownWorktree(repoCfg, stacked.wtPath, { createdJunctions: [], createdVenvDir: null });
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
