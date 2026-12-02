@@ -279,8 +279,8 @@ export function listUnmergedLocalRemoteBranches(
       localPath,
       'for-each-ref',
       '--sort=-committerdate',
-      '--format=%(refname:short)%x1f%(committerdate:iso8601-strict)%x1f%(subject)',
-      'refs/remotes/origin/',
+      '--format=%(refname:short)\t%(committerdate:iso8601-strict)\t%(subject)',
+      'refs/remotes/origin',
     ],
     { allowFailure: true, timeoutMs: 8000 },
   );
@@ -289,7 +289,8 @@ export function listUnmergedLocalRemoteBranches(
   if (metaRes.ok) {
     for (const line of String(metaRes.stdout || '').split(/\r?\n/)) {
       if (!line.trim()) continue;
-      const [refShort, updatedAt, subject] = line.split('\x1f');
+      const [refShort, updatedAt, ...subjectParts] = line.split('\t');
+      const subject = subjectParts.join('\t');
       const branch = String(refShort || '').trim().replace(/^origin\//, '');
       if (!unmergedNames.has(branch)) continue;
       results.push({

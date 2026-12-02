@@ -30,11 +30,67 @@ import {
 import { notifyIfBlocked } from './notifier.mjs';
 import { invokeAgent, invokeAgentJsonVerdict, selectCodeReviewRole } from './agent-runner.mjs';
 import { buildWorkstreamsForRepo, decideBranchRoute } from './branch-intelligence.mjs';
+import {
+  extractStructuredVerdict,
+  runBranchRouteCouncil,
+  runCodeReviewCouncil,
+  runFailureDiagnosisCouncil,
+  runSpecCouncil,
+} from './council-engine.mjs';
+import { loadProjectMetadata, setProjectItemFields, updateProjectDraftIssue } from './project-sync.mjs';
 import { discoverAllRepos, ensureLocalRepoClone, normalizeAutoDiscoverConfig } from './repo-discovery.mjs';
+
+export { extractStructuredVerdict };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MAX_STORED_IDEAS = 50;
+const DRAFT_STATUS_MARKER = '<!-- autopilot-status -->';
+
+export function isFreePoolCouncilEnabled(config, repoCfg = null) {
+  return Boolean(config?.providers?.freellmapi?.enabled === true && repoCfg?.allowFreePool !== false);
+}
+
+/**
+ * Strip previous autopilot status footer and attach fresh execution/PR/block status to a Draft Issue body.
+ */
+export function buildUpdatedDraftBody(originalBody, statusSectionText) {
+  const raw = String(originalBody || '');
+  const idx = raw.indexOf(DRAFT_STATUS_MARKER);
+  const userPart = (idx >= 0 ? raw.slice(0, idx) : raw).replace(/\n---\s*$/, '').trimEnd();
+  if (!statusSectionText) return userPart;
+  return `${userPart ? `${userPart}\n\n---\n` : ''}${DRAFT_STATUS_MARKER}\n${statusSectionText.trim()}\n`;
+}
+
+function syncIdeaProjectCard({ config, ideaRecord, statusName, statusSectionText = '', projectOps = null }) {
+  if (!ideaRecord?.projectItemId) return null;
+  try {
+    const owner = config.project?.owner || config.allowedActor || 'qiezixin-peng';
+    const number = Number(config.project?.number ?? 1);
+    const ops = projectOps || { loadProjectMetadata, setProjectItemFields, updateProjectDraftIssue };
+    const projectMeta = ops.loadProjectMetadata(owner, number);
+    if (ideaRecord.draftIssueId && statusSectionText) {
+      const nextBody = buildUpdatedDraftBody(ideaRecord.rawDraftBody ?? ideaRecord.rawIdea, statusSectionText);
+      ops.updateProjectDraftIssue({
+        projectMeta,
+        itemId: ideaRecord.projectItemId,
+        draftIssueId: ideaRecord.draftIssueId,
+        body: nextBody,
+        statusName,
+      });
+      ideaRecord.lastDraftBody = nextBody;
+      return nextBody;
+    }
+    ops.setProjectItemFields({
+      projectMeta,
+      itemId: ideaRecord.projectItemId,
+      statusName,
+    });
+  } catch (err) {
+    console.warn(`[idea-pipeline] Failed syncing Project #1 card ${ideaRecord.projectItemId}: ${err?.message || err}`);
+  }
+  return null;
+}
 
 /**
  * Resolve which implement-enabled repository an idea belongs to from explicit choice or aliases.
@@ -101,29 +157,6 @@ export function resolveTargetRepo(ideaText, explicitRepo, config) {
     };
   }
   return { ok: true, repoCfg: matches[0].repoCfg };
-}
-
-/**
- * Extract the final fenced JSON verdict block (or fallback JSON object) from an AI response.
- */
-export function extractStructuredVerdict(responseText) {
-  const text = String(responseText || '').trim();
-  if (!text) return null;
-
-  const fencedMatches = [...text.matchAll(/```(?:json)?\s*\r?\n([\s\S]*?)```/gi)];
-  for (let i = fencedMatches.length - 1; i >= 0; i -= 1) {
-    const candidate = fencedMatches[i][1].trim();
-    try {
-      const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed;
-      }
-    } catch {
-      // Try earlier fenced blocks.
-    }
-  }
-  const fallback = extractJsonFromText(text);
-  return fallback && typeof fallback === 'object' && !Array.isArray(fallback) ? fallback : null;
 }
 
 /**
@@ -511,6 +544,18 @@ function pushTimeline(ideaStorePath, ideaRecord, role, status, summary, rounds =
   upsertIdeaRecord(ideaStorePath, ideaRecord);
 }
 
+const AUTOPILOT_BOT_MARKER = '<!-- autopilot-bot -->';
+
+function safeEditIssueLabels(repo, issueNumber, { add = [], remove = [] }) {
+  try {
+    const raw = ghJson(['api', `repos/${repo}/issues/${issueNumber}/labels`], { allowFailure: true });
+    const existingLabels = Array.isArray(raw) ? raw.map((l) => l?.name).filter(Boolean) : [];
+    editIssueLabels(repo, issueNumber, { add, remove, existingLabels });
+  } catch (err) {
+    console.warn(`[idea-pipeline] Non-fatal label sync warning on ${repo}#${issueNumber}: ${err?.message || err}`);
+  }
+}
+
 function blockIdea({ config, repoCfg, dirs, ideaStorePath, ideaRecord, role, reason, questions = [] }) {
   const repo = repoCfg.repo;
   ideaRecord.stage = 'blocked';
@@ -519,43 +564,68 @@ function blockIdea({ config, repoCfg, dirs, ideaStorePath, ideaRecord, role, rea
   ideaRecord.questionsForUser = questions;
   pushTimeline(ideaStorePath, ideaRecord, role, 'blocked', reason);
 
+  const qBlock = questions.length
+    ? `\n\n需要你确认：\n${questions.map((q, i) => `${i + 1}. ${q}`).join('\n')}`
+    : '';
+
   if (ideaRecord.issueNumber) {
+    safeEditIssueLabels(repo, ideaRecord.issueNumber, {
+      remove: ['status:in-progress', 'status:triage', 'status:waiting-review'],
+      add: ['status:blocked'],
+    });
+    if (ideaRecord.issueNodeId) {
+      try {
+        trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'Blocked', [
+          ideaRecord.spec?.priority || 'priority:p2',
+        ]);
+      } catch (err) {
+        console.warn(`[idea-pipeline] Failed syncing blocked Issue status: ${err?.message || err}`);
+      }
+    } else if (ideaRecord.projectItemId) {
+      syncIdeaProjectCard({ config, ideaRecord, statusName: 'Blocked' });
+    }
     try {
-      editIssueLabels(repo, ideaRecord.issueNumber, {
-        remove: ['status:in-progress', 'status:triage', 'status:waiting-review'],
-        add: ['status:blocked'],
-        existingLabels: ['status:in-progress', 'status:triage', 'status:waiting-review'],
-      });
-      trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'Blocked', [
-        ideaRecord.spec?.priority || 'priority:p2',
-      ]);
-      const qBlock = questions.length
-        ? `\n\n需要你确认：\n${questions.map((q, i) => `${i + 1}. ${q}`).join('\n')}`
-        : '';
       postIssueComment(
         repo,
         ideaRecord.issueNumber,
         dirs.tmp,
-        `${formatMentionPrefix(config)}⚠️ AI 接力流水线在 **${role}** 阶段卡住，已标记 \`status:blocked\`。\n\n- 原因：${reason}${qBlock}\n\n> 可直接在本机总控台“回复决策并继续”，AI 团队会从当前断点接力跑完。`,
+        `${AUTOPILOT_BOT_MARKER}\n${formatMentionPrefix(config)}⚠️ AI 自动化流水线在 **${role}** 阶段需要你确认，已移入 \`Blocked\`。\n\n- 原因：${reason}${qBlock}\n\n> 直接在本 Issue 下面回复你的决定，后台会自动识别并接力跑完。`,
       );
     } catch (err) {
-      console.warn(`[idea-pipeline] Failed updating blocked Issue: ${err.message}`);
+      console.warn(`[idea-pipeline] Failed posting blocked comment: ${err?.message || err}`);
     }
+  } else if (ideaRecord.projectItemId) {
+    const statusText = [
+      `### ⚠️ Blocked（等待你确认 · ${role}）`,
+      `- **仓库**：\`${repo}\``,
+      `- **原因**：${reason}`,
+      qBlock,
+      `\n> 请直接编辑本卡片补充决定，并拖回 \`Todo\`，后台自动化会自动检测并继续执行。`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    syncIdeaProjectCard({
+      config,
+      ideaRecord,
+      statusName: 'Blocked',
+      statusSectionText: statusText,
+    });
   }
 
+  upsertIdeaRecord(ideaStorePath, ideaRecord);
   notifyIfBlocked(config, dirs.state, {
     eventType: 'blocked',
     repo,
     issueNumber: ideaRecord.issueNumber || 0,
     title: ideaRecord.spec?.title || ideaRecord.rawIdea.slice(0, 60),
     reason: questions[0] || reason,
-    url: ideaRecord.issueUrl || `https://github.com/${repo}`,
+    url: ideaRecord.issueUrl || `https://github.com/users/${config.project?.owner || config.allowedActor || 'qiezixin-peng'}/projects/${config.project?.number ?? 1}`,
   });
   return ideaRecord;
 }
 
 /**
- * Run AI 0 (`branch_router`) to decide whether an incoming `auto` idea stacks onto an
+ * Run AI 0 (`branch_router` / free-pool council) to decide whether an incoming `auto` idea stacks onto an
  * existing unmerged fork branch or starts a fresh branch off the protected mainline.
  */
 export async function runBranchRouteRelay({
@@ -565,7 +635,7 @@ export async function runBranchRouteRelay({
   ideaStorePath,
   ideaRecord,
   fetchPrsFn = null,
-  decideRouteFn = decideBranchRoute,
+  decideRouteFn = null,
   runCommandFn = runCommand,
 }) {
   ideaRecord.stage = 'routing';
@@ -604,7 +674,9 @@ export async function runBranchRouteRelay({
   });
 
   const combinedIdea = [ideaRecord.rawIdea, ideaRecord.clarification].filter(Boolean).join('\n');
-  const decision = await decideRouteFn({
+  const routeImpl =
+    decideRouteFn || (isFreePoolCouncilEnabled(config, repoCfg) ? runBranchRouteCouncil : decideBranchRoute);
+  const decision = await routeImpl({
     config,
     repoCfg,
     rawIdea: combinedIdea,
@@ -678,187 +750,245 @@ export async function runBranchRouteRelay({
 async function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model, effort }) {
   const maxSpecRounds = config.pipeline?.maxSpecRounds ?? 2;
   const targetBranch = ideaRecord.branchMode === 'stack' && ideaRecord.targetBranch ? ideaRecord.targetBranch : null;
-  const setup = setupWorktree(repoCfg, dirs.worktrees, `idea-${ideaRecord.id.slice(0, 8)}`, 'plan', { targetBranch });
-  const wtPath = setup.wtPath;
+  let wtPath = null;
 
   try {
+    const setup = setupWorktree(repoCfg, dirs.worktrees, `idea-${ideaRecord.id.slice(0, 8)}`, 'plan', { targetBranch });
+    wtPath = setup.wtPath;
     let feedback = '';
     let spec = null;
-    let specReview = null;
+    let councilConverged = false;
     ideaRecord.modelTrace = ideaRecord.modelTrace || {};
 
-    for (let round = 1; round <= maxSpecRounds; round += 1) {
+    if (isFreePoolCouncilEnabled(config, repoCfg)) {
       ideaRecord.stage = 'refining';
       ideaRecord.currentStep = 1;
-      ideaRecord.activeRole = 'AI 1 · 需求细化师';
+      ideaRecord.activeRole = '多模型方案辩论与防飘逸审校';
       upsertIdeaRecord(ideaStorePath, ideaRecord);
 
-      const refinerBrief = buildRefinerBrief({
-        repo: repoCfg.repo,
-        rawIdea: ideaRecord.rawIdea,
-        worktreePath: wtPath,
-        clarification: ideaRecord.clarification,
-        architectFeedback: feedback,
-        round,
-        stackedBranch: targetBranch,
-      });
-      const briefFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-refiner-${round}.md`);
-      fs.mkdirSync(dirs.briefs, { recursive: true });
-      fs.writeFileSync(briefFile, refinerBrief, 'utf8');
-
-      const { res: refRes, verdict: refVerdict } = await invokeAgentJsonVerdict({
+      const councilRes = await runSpecCouncil({
         config,
-        role: 'idea_refiner',
         repoCfg,
         wtPath,
-        dirs,
-        briefFile,
-        mode: 'plan',
-        roleTag: 'refiner',
-        ideaId: ideaRecord.id,
-        round,
-        model,
-        effort,
-        timeoutSeconds: config.planTimeoutSeconds || 600,
-        includeRepoContext: true,
-        extractVerdictFn: extractStructuredVerdict,
-        invokeAgyFn: invokeAgy,
-        runCommandFn: runCommand,
-      });
-      const ai1Label = refRes.providerLabel || 'AI 1';
-      ideaRecord.modelTrace.ai1 = ai1Label;
-
-      if (!refVerdict) {
-        blockIdea({
-          config,
-          repoCfg,
-          dirs,
-          ideaStorePath,
-          ideaRecord,
-          role: 'AI 1 · 需求细化师',
-          reason: `[${ai1Label}] ${refRes.error || refRes.stderr || '需求细化输出未包含有效 JSON 方案结构'}`,
-        });
-        return { ok: false };
-      }
-
-      if (refVerdict.decision === 'NEED_USER_INPUT') {
-        blockIdea({
-          config,
-          repoCfg,
-          dirs,
-          ideaStorePath,
-          ideaRecord,
-          role: 'AI 1 · 需求细化师',
-          reason: `[${ai1Label}] 需要你澄清核心需求细节后再继续`,
-          questions: Array.isArray(refVerdict.questions) ? refVerdict.questions : [],
-        });
-        return { ok: false };
-      }
-
-      spec = refVerdict;
-      ideaRecord.spec = spec;
-      pushTimeline(
-        ideaStorePath,
-        ideaRecord,
-        `AI 1 · 需求细化师 (${ai1Label})`,
-        'done',
-        `${spec.title} (目标文件: ${(spec.targetFiles || []).join(', ')})`,
-        round,
-      );
-
-      ideaRecord.stage = 'spec_review';
-      ideaRecord.currentStep = 2;
-      ideaRecord.activeRole = 'AI 2 · 方案评审官';
-      upsertIdeaRecord(ideaStorePath, ideaRecord);
-
-      const reviewerBrief = buildSpecReviewerBrief({
-        repo: repoCfg.repo,
         rawIdea: ideaRecord.rawIdea,
         clarification: ideaRecord.clarification,
-        spec,
-        worktreePath: wtPath,
-        round,
         stackedBranch: targetBranch,
       });
-      const revBriefFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-spec-review-${round}.md`);
-      fs.writeFileSync(revBriefFile, reviewerBrief, 'utf8');
 
-      const { res: revRes, verdict: parsedSpecReview } = await invokeAgentJsonVerdict({
-        config,
-        role: 'spec_reviewer',
-        repoCfg,
-        wtPath,
-        dirs,
-        briefFile: revBriefFile,
-        mode: 'plan',
-        roleTag: 'spec-review',
-        ideaId: ideaRecord.id,
-        round,
-        model,
-        effort,
-        timeoutSeconds: config.planTimeoutSeconds || 600,
-        includeRepoContext: true,
-        extractVerdictFn: extractStructuredVerdict,
-        invokeAgyFn: invokeAgy,
-        runCommandFn: runCommand,
-      });
-      const ai2Label = revRes.providerLabel || 'AI 2';
-      ideaRecord.modelTrace.ai2 = ai2Label;
+      if (councilRes.ok) {
+        ideaRecord.modelTrace.specCouncil = councilRes.participants;
+        ideaRecord.councilTranscript = councilRes.transcript;
+        const propPart = councilRes.participants.find((p) => p.role.includes('发起'));
+        const critPart = councilRes.participants.find((p) => p.role.includes('对抗'));
+        ideaRecord.modelTrace.ai1 = propPart ? `${propPart.family}/${propPart.model}` : '免费池多模型';
+        ideaRecord.modelTrace.ai2 = critPart ? `${critPart.family}/${critPart.model}` : '多模型对抗审校';
 
-      specReview = parsedSpecReview;
-      if (!specReview) {
-        blockIdea({
-          config,
-          repoCfg,
-          dirs,
-          ideaStorePath,
-          ideaRecord,
-          role: 'AI 2 · 方案评审官',
-          reason: `[${ai2Label}] ${revRes.error || revRes.stderr || '方案评审未输出有效 JSON 评审结论'}`,
-        });
-        return { ok: false };
-      }
+        if (councilRes.decision === 'NEED_USER_INPUT') {
+          blockIdea({
+            config,
+            repoCfg,
+            dirs,
+            ideaStorePath,
+            ideaRecord,
+            role: '多模型方案协商',
+            reason: `[${ideaRecord.modelTrace.ai1} + ${ideaRecord.modelTrace.ai2}] 需要你确认产品取舍后再继续`,
+            questions: councilRes.questions || [],
+          });
+          return { ok: false };
+        }
 
-      if (specReview.verdict === 'NEED_USER_INPUT') {
-        blockIdea({
-          config,
-          repoCfg,
-          dirs,
-          ideaStorePath,
-          ideaRecord,
-          role: 'AI 2 · 方案评审官',
-          reason: `[${ai2Label}] ${specReview.feedback || '方案评审认为存在需人工抉择的边界问题'}`,
-          questions: Array.isArray(specReview.questions) ? specReview.questions : [],
-        });
-        return { ok: false };
-      }
-
-      if (specReview.verdict === 'APPROVE') {
-        ideaRecord.specReviewerNotes = specReview.riskNotes || specReview.feedback || '';
+        spec = councilRes.spec;
+        ideaRecord.spec = spec;
+        ideaRecord.specReviewerNotes = councilRes.riskNotes || councilRes.feedback || '';
         pushTimeline(
           ideaStorePath,
           ideaRecord,
-          `AI 2 · 方案评审官 (${ai2Label})`,
+          `多模型方案辩论 (${(councilRes.participants || []).map((p) => p.model).filter(Boolean).join(' ↔ ')})`,
           'approved',
-          specReview.feedback || '方案审查通过',
-          round,
+          `${spec.title} — ${councilRes.feedback || '防飘逸审查一致通过'}`,
+          councilRes.transcript?.length || 1,
         );
-        break;
+        councilConverged = true;
+      } else {
+        console.warn(`[idea-pipeline] Free-pool spec council fallback to single-agent relay: ${councilRes.error}`);
       }
+    }
 
-      feedback = specReview.feedback || '请进一步细化方案边界并补充测试验证点';
-      pushTimeline(ideaStorePath, ideaRecord, `AI 2 · 方案评审官 (${ai2Label})`, 'revise', feedback, round);
-      if (round === maxSpecRounds) {
-        blockIdea({
+    if (!councilConverged) {
+      let specReview = null;
+      for (let round = 1; round <= maxSpecRounds; round += 1) {
+        ideaRecord.stage = 'refining';
+        ideaRecord.currentStep = 1;
+        ideaRecord.activeRole = 'AI 1 · 需求细化师';
+        upsertIdeaRecord(ideaStorePath, ideaRecord);
+
+        const refinerBrief = buildRefinerBrief({
+          repo: repoCfg.repo,
+          rawIdea: ideaRecord.rawIdea,
+          worktreePath: wtPath,
+          clarification: ideaRecord.clarification,
+          architectFeedback: feedback,
+          round,
+          stackedBranch: targetBranch,
+        });
+        const briefFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-refiner-${round}.md`);
+        fs.mkdirSync(dirs.briefs, { recursive: true });
+        fs.writeFileSync(briefFile, refinerBrief, 'utf8');
+
+        const { res: refRes, verdict: refVerdict } = await invokeAgentJsonVerdict({
           config,
+          role: 'idea_refiner',
           repoCfg,
+          wtPath,
           dirs,
+          briefFile,
+          mode: 'plan',
+          roleTag: 'refiner',
+          ideaId: ideaRecord.id,
+          round,
+          model,
+          effort,
+          timeoutSeconds: config.planTimeoutSeconds || 600,
+          includeRepoContext: true,
+          extractVerdictFn: extractStructuredVerdict,
+          invokeAgyFn: invokeAgy,
+          runCommandFn: runCommand,
+        });
+        const ai1Label = refRes.providerLabel || 'AI 1';
+        ideaRecord.modelTrace.ai1 = ai1Label;
+
+        if (!refVerdict) {
+          blockIdea({
+            config,
+            repoCfg,
+            dirs,
+            ideaStorePath,
+            ideaRecord,
+            role: 'AI 1 · 需求细化师',
+            reason: `[${ai1Label}] ${refRes.error || refRes.stderr || '需求细化输出未包含有效 JSON 方案结构'}`,
+          });
+          return { ok: false };
+        }
+
+        if (refVerdict.decision === 'NEED_USER_INPUT') {
+          blockIdea({
+            config,
+            repoCfg,
+            dirs,
+            ideaStorePath,
+            ideaRecord,
+            role: 'AI 1 · 需求细化师',
+            reason: `[${ai1Label}] 需要你澄清核心需求细节后再继续`,
+            questions: Array.isArray(refVerdict.questions) ? refVerdict.questions : [],
+          });
+          return { ok: false };
+        }
+
+        spec = refVerdict;
+        ideaRecord.spec = spec;
+        pushTimeline(
           ideaStorePath,
           ideaRecord,
-          role: 'AI 2 · 方案评审官',
-          reason: `[${ai2Label}] 方案经过 ${maxSpecRounds} 轮内部修订仍未通过：${feedback}`,
+          `AI 1 · 需求细化师 (${ai1Label})`,
+          'done',
+          `${spec.title} (目标文件: ${(spec.targetFiles || []).join(', ')})`,
+          round,
+        );
+
+        ideaRecord.stage = 'spec_review';
+        ideaRecord.currentStep = 2;
+        ideaRecord.activeRole = 'AI 2 · 方案评审官';
+        upsertIdeaRecord(ideaStorePath, ideaRecord);
+
+        const reviewerBrief = buildSpecReviewerBrief({
+          repo: repoCfg.repo,
+          rawIdea: ideaRecord.rawIdea,
+          clarification: ideaRecord.clarification,
+          spec,
+          worktreePath: wtPath,
+          round,
+          stackedBranch: targetBranch,
         });
-        return { ok: false };
+        const revBriefFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-spec-review-${round}.md`);
+        fs.writeFileSync(revBriefFile, reviewerBrief, 'utf8');
+
+        const { res: revRes, verdict: parsedSpecReview } = await invokeAgentJsonVerdict({
+          config,
+          role: 'spec_reviewer',
+          repoCfg,
+          wtPath,
+          dirs,
+          briefFile: revBriefFile,
+          mode: 'plan',
+          roleTag: 'spec-review',
+          ideaId: ideaRecord.id,
+          round,
+          model,
+          effort,
+          timeoutSeconds: config.planTimeoutSeconds || 600,
+          includeRepoContext: true,
+          extractVerdictFn: extractStructuredVerdict,
+          invokeAgyFn: invokeAgy,
+          runCommandFn: runCommand,
+        });
+        const ai2Label = revRes.providerLabel || 'AI 2';
+        ideaRecord.modelTrace.ai2 = ai2Label;
+
+        specReview = parsedSpecReview;
+        if (!specReview) {
+          blockIdea({
+            config,
+            repoCfg,
+            dirs,
+            ideaStorePath,
+            ideaRecord,
+            role: 'AI 2 · 方案评审官',
+            reason: `[${ai2Label}] ${revRes.error || revRes.stderr || '方案评审未输出有效 JSON 评审结论'}`,
+          });
+          return { ok: false };
+        }
+
+        if (specReview.verdict === 'NEED_USER_INPUT') {
+          blockIdea({
+            config,
+            repoCfg,
+            dirs,
+            ideaStorePath,
+            ideaRecord,
+            role: 'AI 2 · 方案评审官',
+            reason: `[${ai2Label}] ${specReview.feedback || '方案评审认为存在需人工抉择的边界问题'}`,
+            questions: Array.isArray(specReview.questions) ? specReview.questions : [],
+          });
+          return { ok: false };
+        }
+
+        if (specReview.verdict === 'APPROVE') {
+          ideaRecord.specReviewerNotes = specReview.riskNotes || specReview.feedback || '';
+          pushTimeline(
+            ideaStorePath,
+            ideaRecord,
+            `AI 2 · 方案评审官 (${ai2Label})`,
+            'approved',
+            specReview.feedback || '方案审查通过',
+            round,
+          );
+          break;
+        }
+
+        feedback = specReview.feedback || '请进一步细化方案边界并补充测试验证点';
+        pushTimeline(ideaStorePath, ideaRecord, `AI 2 · 方案评审官 (${ai2Label})`, 'revise', feedback, round);
+        if (round === maxSpecRounds) {
+          blockIdea({
+            config,
+            repoCfg,
+            dirs,
+            ideaStorePath,
+            ideaRecord,
+            role: 'AI 2 · 方案评审官',
+            reason: `[${ai2Label}] 方案经过 ${maxSpecRounds} 轮内部修订仍未通过：${feedback}`,
+          });
+          return { ok: false };
+        }
       }
     }
 
@@ -886,14 +1016,14 @@ async function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, 
           `> ${ideaRecord.rawIdea.replace(/\r?\n/g, '\n> ')}`,
           ideaRecord.clarification ? `\n> 补充决策：${ideaRecord.clarification.replace(/\r?\n/g, ' ')}` : '',
           ``,
-          `## AI 1 细化方案 & AI 2 评审要点`,
+          `## AI 方案与多模型审校要点`,
           ``,
           `- **问题与目标**：${spec.problem}`,
           `- **实施方案**：${spec.proposedSolution}`,
           `- **涉及文件**：${(spec.targetFiles || []).map((f) => `\`${f}\``).join('、') || '见实现 PR'}`,
           `- **验收标准**：`,
           ...(spec.acceptanceCriteria || []).map((c) => `  - [ ] ${c}`),
-          ideaRecord.specReviewerNotes ? `- **方案评审提醒**：${ideaRecord.specReviewerNotes}` : '',
+          ideaRecord.specReviewerNotes ? `- **防飘逸提醒**：${ideaRecord.specReviewerNotes}` : '',
           ``,
           `<!-- automation-kit:idea-id:${ideaRecord.id} -->`,
         ]
@@ -947,25 +1077,96 @@ async function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, 
         }
       }
     } else {
-      editIssueLabels(repoCfg.repo, ideaRecord.issueNumber, {
+      safeEditIssueLabels(repoCfg.repo, ideaRecord.issueNumber, {
         remove: ['status:blocked', 'status:triage'],
         add: ['status:in-progress'],
-        existingLabels: ['status:blocked', 'status:triage'],
       });
     }
 
     if (ideaRecord.issueNumber && ideaRecord.issueNodeId) {
       trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'In Progress', [issueType, priority]);
+    } else if (ideaRecord.projectItemId && ideaRecord.draftIssueId) {
+      syncIdeaProjectCard({
+        config,
+        ideaRecord,
+        statusName: 'In Progress',
+        statusSectionText: [
+          `### 🔵 正在自动开发`,
+          `- **目标仓库**：\`${repoCfg.repo}\``,
+          `- **收敛方案**：${spec.title}`,
+          ideaRecord.specReviewerNotes ? `- **防飘逸要点**：${ideaRecord.specReviewerNotes}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      });
     }
     return { ok: true, spec, issueType, priority };
+  } catch (err) {
+    blockIdea({
+      config,
+      repoCfg,
+      dirs,
+      ideaStorePath,
+      ideaRecord,
+      role: ideaRecord.activeRole || '方案细化与审校',
+      reason: String(err?.message || err).slice(0, 400),
+    });
+    return { ok: false, error: err?.message || String(err) };
   } finally {
-    teardownWorktree(repoCfg, wtPath, { createdJunctions: [], createdVenvDir: null });
+    if (wtPath) {
+      teardownWorktree(repoCfg, wtPath, { createdJunctions: [], createdVenvDir: null });
+    }
   }
 }
 
-async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, spec, issueType, priority, model, effort }) {
-  const maxFixRounds = config.pipeline?.maxFixRounds ?? config.maxFixRounds ?? 2;
-  const maxReviewRounds = config.pipeline?.maxReviewRounds ?? 2;
+function formatMultiModelSummary(trace = {}) {
+  const lines = [];
+  if (trace.ai0) lines.push(`- **分叉路由**：${trace.ai0}`);
+  if (Array.isArray(trace.specCouncil) && trace.specCouncil.length > 0) {
+    lines.push(`- **方案对抗辩论**：${trace.specCouncil.map((p) => `${p.role}(${p.family}/${p.model})`).join(' → ')}`);
+  }
+  if (Array.isArray(trace.failureDiagnoses) && trace.failureDiagnoses.length > 0) {
+    lines.push(`- **故障联合会诊**：${[...new Set(trace.failureDiagnoses)].join(' + ')}`);
+  }
+  if (Array.isArray(trace.codeReviewCouncil) && trace.codeReviewCouncil.length > 0) {
+    lines.push(`- **代码双视角审计**：${trace.codeReviewCouncil.map((p) => `${p.role}(${p.family}/${p.model})`).join(' + ')}`);
+  }
+  return lines;
+}
+
+export async function runDevAndCodeReviewRelay({
+  config,
+  repoCfg,
+  dirs,
+  ideaStorePath,
+  ideaRecord,
+  spec,
+  issueType,
+  priority,
+  model,
+  effort,
+  setupWorktreeFn = setupWorktree,
+  bootstrapWorktreeFn = bootstrapWorktree,
+  teardownWorktreeFn = teardownWorktree,
+  verifyWorktreeFn = verifyWorktree,
+  invokeAgentFn = invokeAgent,
+  getChangedFilesFn = getChangedFiles,
+  runCommandFn = runCommand,
+  failureDiagnosisFn = runFailureDiagnosisCouncil,
+  codeReviewCouncilFn = runCodeReviewCouncil,
+  ghJsonFn = ghJson,
+}) {
+  const maxFixRounds = config.pipeline?.maxFixRounds ?? config.maxFixRounds ?? 5;
+  const maxReviewRounds = config.pipeline?.maxReviewRounds ?? 4;
+  const goalAnchor = [
+    `<GOAL_ANCHOR>`,
+    `Repository: ${repoCfg.repo}`,
+    `User Raw Idea: ${ideaRecord.rawIdea}`,
+    ideaRecord.clarification ? `Clarification: ${ideaRecord.clarification}` : '',
+    `</GOAL_ANCHOR>`,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   let wtPath = null;
   let bootstrapState = { createdJunctions: [], createdVenvDir: null };
@@ -973,11 +1174,11 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
   try {
     const workRef = ideaRecord.issueNumber || `idea-${ideaRecord.id.slice(0, 8)}`;
     const targetBranch = ideaRecord.branchMode === 'stack' && ideaRecord.targetBranch ? ideaRecord.targetBranch : null;
-    const setup = setupWorktree(repoCfg, dirs.worktrees, workRef, 'implement', { targetBranch });
+    const setup = setupWorktreeFn(repoCfg, dirs.worktrees, workRef, 'implement', { targetBranch });
     wtPath = setup.wtPath;
     const branchName = setup.branchName;
     const defaultBranch = setup.defaultBranch;
-    bootstrapState = bootstrapWorktree(repoCfg, wtPath);
+    bootstrapState = bootstrapWorktreeFn(repoCfg, wtPath);
     ideaRecord.modelTrace = ideaRecord.modelTrace || {};
     ideaRecord.branch = branchName;
 
@@ -1001,7 +1202,7 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
     const devBriefFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-dev-1.md`);
     fs.writeFileSync(devBriefFile, devBrief, 'utf8');
 
-    let agyDevRes = await invokeAgent({
+    let agyDevRes = await invokeAgentFn({
       config,
       role: 'developer',
       repoCfg,
@@ -1013,28 +1214,96 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
       effort,
       timeoutSeconds: config.implementTimeoutSeconds || 1800,
       invokeAgyFn: invokeAgy,
-      runCommandFn: runCommand,
+      runCommandFn,
     });
     let ai3Label = agyDevRes.providerLabel || 'AI 3';
     ideaRecord.modelTrace.ai3 = ai3Label;
 
     const runVerificationWithSelfHeal = async () => {
-      let verifyRes = verifyWorktree(config, repoCfg, wtPath);
+      let verifyRes = verifyWorktreeFn(config, repoCfg, wtPath);
       let fixRound = 0;
+      let stagnantReason = null;
+      let diagRan = false;
+      let lastPostDiagFp = null;
+      let postDiagRepeatCount = 0;
+      const previousAttempts = [];
+
       while (!verifyRes.ok && fixRound < maxFixRounds && (agyDevRes.conversationId || agyDevRes.messages)) {
+        const diffHead = runCommandFn('git', ['-C', wtPath, 'diff', 'HEAD'], { allowFailure: true }).stdout || '';
+        const statusShort = runCommandFn('git', ['-C', wtPath, 'status', '--porcelain'], { allowFailure: true }).stdout || '';
+        const fp = crypto
+          .createHash('sha256')
+          .update(`${statusShort.slice(0, 4000)}\n${diffHead.slice(0, 16000)}\n---\n${String(verifyRes.summaryText || '').slice(0, 2000)}`)
+          .digest('hex')
+          .slice(0, 16);
+
+        if (diagRan) {
+          if (lastPostDiagFp === fp) {
+            postDiagRepeatCount += 1;
+            if (postDiagRepeatCount >= 2) {
+              stagnantReason = `多模型会诊后仍连续重复完全相同的代码 diff 与报错指纹 (${fp})，停止无效重试并升级人工决策`;
+              break;
+            }
+          } else {
+            lastPostDiagFp = fp;
+            postDiagRepeatCount = 0;
+          }
+        }
+
+        previousAttempts.push(String(verifyRes.summaryText || '').slice(0, 300));
         fixRound += 1;
+
+        let councilDiagSection = '';
+        if (fixRound >= 2 && (!diagRan || fp !== lastPostDiagFp) && isFreePoolCouncilEnabled(config, repoCfg)) {
+          try {
+            const diagRes = await failureDiagnosisFn({
+              config,
+              repoCfg,
+              goalAnchor,
+              spec,
+              verifyOutput: verifyRes.summaryText,
+              diffText: diffHead,
+              previousAttempts,
+            });
+            if (!diagRan) {
+              diagRan = true;
+              lastPostDiagFp = fp;
+              postDiagRepeatCount = 0;
+            }
+            if (diagRes?.ok && diagRes.summaryText) {
+              councilDiagSection = `\n## 多模型故障联合会诊建议（请打破单模型惯性，按下列排查思路彻底修复）\n${diagRes.summaryText}\n`;
+              ideaRecord.modelTrace.failureDiagnoses = [
+                ...(ideaRecord.modelTrace.failureDiagnoses || []),
+                ...(diagRes.diagnoses || []).map((d) => `${d.family}/${d.model}`),
+              ];
+              pushTimeline(
+                ideaStorePath,
+                ideaRecord,
+                '故障多模型会诊',
+                'done',
+                (diagRes.diagnoses || []).map((d) => `${d.model}: ${d.rootCause}`).join('；'),
+                fixRound,
+              );
+            }
+          } catch (diagErr) {
+            console.warn(`[idea-pipeline] Failure diagnosis council skipped: ${diagErr?.message || diagErr}`);
+          }
+        }
+
         const fixBrief = [
-          `# Fix Verification Failures (Pass #${fixRound})`,
+          `# Fix Verification Failures (Pass #${fixRound}/${maxFixRounds})`,
           ``,
           `\`\`\`text`,
           String(verifyRes.summaryText || '').slice(0, 8000),
           `\`\`\``,
-          ``,
-          `Fix cleanly without weakening tests or .engineering-guard/*.yaml, verify locally, and leave changes uncommitted.`,
-        ].join('\n');
+          councilDiagSection,
+          `Fix every root cause cleanly without weakening tests or .engineering-guard/*.yaml, verify locally, and leave edits uncommitted.`,
+        ]
+          .filter(Boolean)
+          .join('\n');
         const fixFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-fix-${fixRound}-${Date.now()}.md`);
         fs.writeFileSync(fixFile, fixBrief, 'utf8');
-        agyDevRes = await invokeAgent({
+        agyDevRes = await invokeAgentFn({
           config,
           role: 'developer',
           repoCfg,
@@ -1048,16 +1317,16 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
           effort,
           timeoutSeconds: config.fixTimeoutSeconds || 900,
           invokeAgyFn: invokeAgy,
-          runCommandFn: runCommand,
+          runCommandFn,
         });
         ai3Label = agyDevRes.providerLabel || ai3Label;
         ideaRecord.modelTrace.ai3 = ai3Label;
-        verifyRes = verifyWorktree(config, repoCfg, wtPath);
+        verifyRes = verifyWorktreeFn(config, repoCfg, wtPath);
       }
-      return { verifyRes, fixRound };
+      return { verifyRes, fixRound, stagnantReason };
     };
 
-    let { verifyRes, fixRound } = await runVerificationWithSelfHeal();
+    let { verifyRes, fixRound, stagnantReason } = await runVerificationWithSelfHeal();
     if (!verifyRes.ok) {
       blockIdea({
         config,
@@ -1066,7 +1335,9 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
         ideaStorePath,
         ideaRecord,
         role: 'AI 3 · 研发工程师',
-        reason: `[${ai3Label}] 自愈重试 ${fixRound} 轮后独立验证仍失败：${verifyRes.summaryText.slice(0, 500)}`,
+        reason: stagnantReason
+          ? `[${ai3Label}] ${stagnantReason}（最后错误：${verifyRes.summaryText.slice(0, 350)}）`
+          : `[${ai3Label}] 自愈重试 ${fixRound} 轮后独立验证仍失败：${verifyRes.summaryText.slice(0, 500)}`,
       });
       return { ok: false };
     }
@@ -1083,8 +1354,8 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
     let reviewVerdict = null;
     for (let reviewRound = 1; reviewRound <= maxReviewRounds; reviewRound += 1) {
       cleanupBootstrapArtifacts(wtPath, { createdJunctions: [], createdVenvDir: null });
-      runCommand('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
-      const changedFiles = getChangedFiles(wtPath);
+      runCommandFn('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
+      const changedFiles = getChangedFilesFn(wtPath);
       if (changedFiles.length === 0) {
         blockIdea({
           config,
@@ -1113,85 +1384,134 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
 
       ideaRecord.stage = 'code_review';
       ideaRecord.currentStep = 4;
-      ideaRecord.activeRole = 'AI 4 · 独立审查官';
+      ideaRecord.activeRole = 'AI 4 · 多模型交叉审查';
       upsertIdeaRecord(ideaStorePath, ideaRecord);
 
       const diffFilePath = path.join(dirs.briefs, `idea-${ideaRecord.id}-diff-${reviewRound}.txt`);
       writeWorktreeDiffSnapshot(wtPath, changedFiles, diffFilePath);
-      const revBrief = buildCodeReviewerBrief({
-        repo: repoCfg.repo,
-        issueNumber: workRef,
-        spec,
-        diffFilePath,
-        changedFiles,
-        verifySummary: verifyRes.summaryText,
-        worktreePath: wtPath,
-        round: reviewRound,
-      });
-      const revBriefFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-codereview-${reviewRound}.md`);
-      fs.writeFileSync(revBriefFile, revBrief, 'utf8');
+      const diffText = fs.existsSync(diffFilePath) ? fs.readFileSync(diffFilePath, 'utf8') : '';
 
-      const trackedDiffBeforeReview =
-        runCommand('git', ['-C', wtPath, 'diff', 'HEAD'], { allowFailure: true }).stdout || '';
+      let needSubFinalReview = true;
+      let councilContextNote = '';
+      let ai4Label = 'AI 4';
 
-      const reviewRole = selectCodeReviewRole(verifyRes);
-      const { res: revRes, verdict: parsedReviewVerdict } = await invokeAgentJsonVerdict({
-        config,
-        role: reviewRole,
-        repoCfg,
-        wtPath,
-        dirs,
-        briefFile: revBriefFile,
-        mode: 'implement',
-        roleTag: 'codereview',
-        ideaId: ideaRecord.id,
-        round: reviewRound,
-        model,
-        effort,
-        timeoutSeconds: config.planTimeoutSeconds || 600,
-        extraContextFiles: [diffFilePath],
-        extractVerdictFn: extractStructuredVerdict,
-        invokeAgyFn: invokeAgy,
-        runCommandFn: runCommand,
-      });
-      const ai4Label = revRes.providerLabel || 'AI 4';
+      if (isFreePoolCouncilEnabled(config, repoCfg)) {
+        const councilRev = await codeReviewCouncilFn({
+          config,
+          repoCfg,
+          goalAnchor,
+          spec,
+          changedFiles,
+          diffText,
+          verifyRes,
+        });
+        if (Array.isArray(councilRev.participants) && councilRev.participants.length > 0) {
+          ideaRecord.modelTrace.codeReviewCouncil = councilRev.participants;
+          ai4Label = councilRev.participants.map((p) => p.model).join(' + ');
+        }
+
+        if (councilRev.verdict === 'APPROVE' && !councilRev.escalateToSubscription) {
+          needSubFinalReview = false;
+          reviewVerdict = {
+            verdict: 'APPROVE',
+            summary: councilRev.summary || '免费池跨家族双视角代码审查通过',
+            issues: [],
+          };
+        } else if (councilRev.verdict === 'REQUEST_CHANGES') {
+          needSubFinalReview = false;
+          reviewVerdict = {
+            verdict: 'REQUEST_CHANGES',
+            summary: councilRev.summary || '免费池双视角审查发现缺陷或目标飘逸',
+            issues: councilRev.issues || [],
+          };
+        } else {
+          councilContextNote = councilRev.summary
+            ? `\n\n> 免费池双视角预审意见：${councilRev.summary}${
+                councilRev.issues?.length ? `；关注点：${councilRev.issues.join('；')}` : ''
+              }`
+            : '';
+        }
+      }
+
+      if (needSubFinalReview) {
+        const revBrief =
+          buildCodeReviewerBrief({
+            repo: repoCfg.repo,
+            issueNumber: workRef,
+            spec,
+            diffFilePath,
+            changedFiles,
+            verifySummary: verifyRes.summaryText,
+            worktreePath: wtPath,
+            round: reviewRound,
+          }) + councilContextNote;
+        const revBriefFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-codereview-${reviewRound}.md`);
+        fs.writeFileSync(revBriefFile, revBrief, 'utf8');
+
+        const trackedDiffBeforeReview =
+          runCommandFn('git', ['-C', wtPath, 'diff', 'HEAD'], { allowFailure: true }).stdout || '';
+
+        const reviewRole = selectCodeReviewRole(verifyRes);
+        const { res: revRes, verdict: parsedReviewVerdict } = await invokeAgentJsonVerdict({
+          config,
+          role: reviewRole,
+          repoCfg,
+          wtPath,
+          dirs,
+          briefFile: revBriefFile,
+          mode: 'implement',
+          roleTag: 'codereview',
+          ideaId: ideaRecord.id,
+          round: reviewRound,
+          model,
+          effort,
+          timeoutSeconds: config.planTimeoutSeconds || 600,
+          extraContextFiles: [diffFilePath],
+          extractVerdictFn: extractStructuredVerdict,
+          invokeAgentFn,
+          invokeAgyFn: invokeAgy,
+          runCommandFn,
+        });
+        ai4Label = revRes.providerLabel || ai4Label;
+
+        cleanupBootstrapArtifacts(wtPath, { createdJunctions: [], createdVenvDir: null });
+        runCommandFn('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
+        const changedAfterReview = getChangedFilesFn(wtPath);
+        const unauthorizedReviewEdits = changedAfterReview.filter((f) => !changedFiles.includes(f));
+        const trackedDiffAfterReview =
+          runCommandFn('git', ['-C', wtPath, 'diff', 'HEAD'], { allowFailure: true }).stdout || '';
+        if (unauthorizedReviewEdits.length > 0 || trackedDiffAfterReview !== trackedDiffBeforeReview) {
+          blockIdea({
+            config,
+            repoCfg,
+            dirs,
+            ideaStorePath,
+            ideaRecord,
+            role: 'AI 4 · 独立审查官',
+            reason:
+              unauthorizedReviewEdits.length > 0
+                ? `[${ai4Label}] 独立审查阶段意外修改了仓库文件: ${unauthorizedReviewEdits.join(', ')}`
+                : `[${ai4Label}] 独立审查阶段意外修改了待审代码 diff`,
+          });
+          return { ok: false };
+        }
+
+        reviewVerdict = parsedReviewVerdict;
+        if (!reviewVerdict) {
+          blockIdea({
+            config,
+            repoCfg,
+            dirs,
+            ideaStorePath,
+            ideaRecord,
+            role: 'AI 4 · 独立审查官',
+            reason: `[${ai4Label}] ${revRes.error || revRes.stderr || '独立代码审查未返回有效 JSON 结论'}`,
+          });
+          return { ok: false };
+        }
+      }
+
       ideaRecord.modelTrace.ai4 = ai4Label;
-
-      cleanupBootstrapArtifacts(wtPath, { createdJunctions: [], createdVenvDir: null });
-      runCommand('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
-      const changedAfterReview = getChangedFiles(wtPath);
-      const unauthorizedReviewEdits = changedAfterReview.filter((f) => !changedFiles.includes(f));
-      const trackedDiffAfterReview =
-        runCommand('git', ['-C', wtPath, 'diff', 'HEAD'], { allowFailure: true }).stdout || '';
-      if (unauthorizedReviewEdits.length > 0 || trackedDiffAfterReview !== trackedDiffBeforeReview) {
-        blockIdea({
-          config,
-          repoCfg,
-          dirs,
-          ideaStorePath,
-          ideaRecord,
-          role: 'AI 4 · 独立审查官',
-          reason:
-            unauthorizedReviewEdits.length > 0
-              ? `[${ai4Label}] 独立审查阶段意外修改了仓库文件: ${unauthorizedReviewEdits.join(', ')}`
-              : `[${ai4Label}] 独立审查阶段意外修改了待审代码 diff`,
-        });
-        return { ok: false };
-      }
-
-      reviewVerdict = parsedReviewVerdict;
-      if (!reviewVerdict) {
-        blockIdea({
-          config,
-          repoCfg,
-          dirs,
-          ideaStorePath,
-          ideaRecord,
-          role: 'AI 4 · 独立审查官',
-          reason: `[${ai4Label}] ${revRes.error || revRes.stderr || '独立代码审查未返回有效 JSON 结论'}`,
-        });
-        return { ok: false };
-      }
 
       if (reviewVerdict.verdict === 'NEED_USER_INPUT') {
         blockIdea({
@@ -1259,7 +1579,7 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
       const reworkFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-rework-${reviewRound}.md`);
       fs.writeFileSync(reworkFile, reworkBrief, 'utf8');
 
-      agyDevRes = await invokeAgent({
+      agyDevRes = await invokeAgentFn({
         config,
         role: 'developer',
         repoCfg,
@@ -1273,7 +1593,7 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
         effort,
         timeoutSeconds: config.fixTimeoutSeconds || 900,
         invokeAgyFn: invokeAgy,
-        runCommandFn: runCommand,
+        runCommandFn,
       });
       ai3Label = agyDevRes.providerLabel || ai3Label;
       ideaRecord.modelTrace.ai3 = ai3Label;
@@ -1288,7 +1608,9 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
           ideaStorePath,
           ideaRecord,
           role: 'AI 3 · 研发工程师',
-          reason: `[${ai3Label}] 按审查意见返工后验证失败：${verifyRes.summaryText.slice(0, 500)}`,
+          reason: recheck.stagnantReason
+            ? `[${ai3Label}] ${recheck.stagnantReason}`
+            : `[${ai3Label}] 按审查意见返工后验证失败：${verifyRes.summaryText.slice(0, 500)}`,
         });
         return { ok: false };
       }
@@ -1303,8 +1625,8 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
     }
 
     cleanupBootstrapArtifacts(wtPath, bootstrapState);
-    runCommand('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
-    const finalChanged = getChangedFiles(wtPath);
+    runCommandFn('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
+    const finalChanged = getChangedFilesFn(wtPath);
     const sensitiveFinal = finalChanged.filter(isSensitivePath);
     if (finalChanged.length === 0 || sensitiveFinal.length > 0) {
       blockIdea({
@@ -1322,16 +1644,17 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
     if (isProtectedBranchName(branchName, defaultBranch)) {
       throw new Error(`安全拦截：严禁直接推送到受保护主线分支 ${branchName}`);
     }
-    runCommand('git', ['-C', wtPath, 'add', '-A']);
+    runCommandFn('git', ['-C', wtPath, 'add', '-A']);
     const cleanTitle = String(spec.title || (ideaRecord.issueNumber ? `Issue #${ideaRecord.issueNumber}` : workRef))
       .replace(/[\r\n]+/g, ' ')
       .trim();
     const commitPrefix = ideaRecord.issueNumber ? `ai(issue-#${ideaRecord.issueNumber})` : `ai(${workRef})`;
-    runCommand('git', ['-C', wtPath, 'commit', '-m', `${commitPrefix}: ${cleanTitle.slice(0, 72)}`]);
-    runCommand('git', ['-C', wtPath, 'push', '-u', 'origin', branchName], { timeoutMs: 120000 });
+    runCommandFn('git', ['-C', wtPath, 'commit', '-m', `${commitPrefix}: ${cleanTitle.slice(0, 72)}`]);
+    runCommandFn('git', ['-C', wtPath, 'push', '-u', 'origin', branchName], { timeoutMs: 120000 });
 
     const isDraft = Boolean(verifyRes.aeg?.requireApproval);
     const trace = ideaRecord.modelTrace || {};
+    const councilLines = formatMultiModelSummary(trace);
     const prBody = [
       ideaRecord.issueNumber ? `## 关联 Issue\n\nCloses #${ideaRecord.issueNumber}\n` : '',
       `## 4-AI 接力摘要`,
@@ -1339,10 +1662,11 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
       ideaRecord.branchDecision?.reason
         ? `- **⓪ 分叉路由 (${trace.ai0 || 'AI 0'})**：${ideaRecord.branchDecision.reason}`
         : '',
-      `- **① 需求细化 (AI 1 · ${trace.ai1 || 'AI 1'})**：${spec.problem}`,
-      `- **② 方案评审 (AI 2 · ${trace.ai2 || 'AI 2'})**：${ideaRecord.specReviewerNotes || '通过'}`,
-      `- **③ 自动开发 (AI 3 · ${trace.ai3 || ai3Label})**：${agyDevRes.response.trim().slice(0, 3000) || cleanTitle}`,
-      `- **④ 独立审查 (AI 4 · ${trace.ai4 || 'AI 4'})**：${ideaRecord.codeReviewSummary || 'APPROVE'}`,
+      `- **① 需求细化 (${trace.ai1 || 'AI 1'})**：${spec.problem}`,
+      `- **② 方案防飘逸审校 (${trace.ai2 || 'AI 2'})**：${ideaRecord.specReviewerNotes || '通过'}`,
+      `- **③ 自动开发 (${trace.ai3 || ai3Label})**：${agyDevRes.response.trim().slice(0, 3000) || cleanTitle}`,
+      `- **④ 独立审查 (${trace.ai4 || 'AI 4'})**：${ideaRecord.codeReviewSummary || 'APPROVE'}`,
+      councilLines.length ? `\n## 多模型协同与防飘逸记录\n\n${councilLines.join('\n')}` : '',
       ``,
       `## 独立验收结果`,
       ``,
@@ -1359,7 +1683,7 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
     let stackedOntoExistingPr = false;
 
     const existingOpenPrs = setup.isStacked
-      ? ghJson([
+      ? ghJsonFn([
           'pr',
           'list',
           '--repo',
@@ -1391,7 +1715,7 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
             const nextBody = `${String(existingPr.body || '').trim()}\n\n${closeTag}\n`;
             fs.writeFileSync(editedBodyFile, nextBody, 'utf8');
             try {
-              runCommand(
+              runCommandFn(
                 'gh',
                 ['pr', 'edit', String(prNumber), '--repo', repoCfg.repo, '--body-file', editedBodyFile],
                 { timeoutMs: 60000 },
@@ -1409,7 +1733,7 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
           'utf8',
         );
         try {
-          runCommand(
+          runCommandFn(
             'gh',
             ['pr', 'comment', String(prNumber), '--repo', repoCfg.repo, '--body-file', stackedCommentFile],
             { timeoutMs: 60000 },
@@ -1419,7 +1743,7 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
         }
 
         if (isDraft && !existingPr.isDraft) {
-          runCommand('gh', ['pr', 'ready', '--undo', String(prNumber), '--repo', repoCfg.repo], { allowFailure: true });
+          runCommandFn('gh', ['pr', 'ready', '--undo', String(prNumber), '--repo', repoCfg.repo], { allowFailure: true });
         }
       } else {
         const prArgs = [
@@ -1437,10 +1761,10 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
           prBodyFile,
         ];
         if (isDraft) prArgs.push('--draft');
-        prUrl = runCommand('gh', prArgs, { timeoutMs: 120000 }).stdout.trim();
+        prUrl = runCommandFn('gh', prArgs, { timeoutMs: 120000 }).stdout.trim();
         if (prUrl) {
           try {
-            const prInfo = ghJson(['pr', 'view', prUrl, '--json', 'number,id']);
+            const prInfo = ghJsonFn(['pr', 'view', prUrl, '--json', 'number,id']);
             prNumber = prInfo.number;
             prNodeId = prInfo.id;
           } catch {
@@ -1453,32 +1777,55 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
     }
 
     if (ideaRecord.issueNumber) {
-      editIssueLabels(repoCfg.repo, ideaRecord.issueNumber, {
+      safeEditIssueLabels(repoCfg.repo, ideaRecord.issueNumber, {
         remove: ['status:in-progress'],
         add: ['status:waiting-review'],
-        existingLabels: ['status:in-progress'],
       });
-      trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'Waiting Review', [issueType, priority]);
+      if (ideaRecord.issueNodeId) {
+        trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'Waiting Review', [issueType, priority]);
+      } else if (ideaRecord.projectItemId) {
+        syncIdeaProjectCard({ config, ideaRecord, statusName: 'Waiting Review' });
+      }
     }
     if (prNodeId) {
       trySyncProjectStatus(config, repoCfg, prNodeId, 'Waiting Review', [issueType, priority]);
     }
+    if (!ideaRecord.issueNumber && ideaRecord.projectItemId && ideaRecord.draftIssueId) {
+      syncIdeaProjectCard({
+        config,
+        ideaRecord,
+        statusName: 'Waiting Review',
+        statusSectionText: [
+          `### 🟣 Waiting Review（PR 已就绪，等你审核合并）`,
+          `- **PR**：${prUrl}`,
+          `- **分支**：\`${branchName}\` → \`${defaultBranch}\``,
+          `- **独立验收**：${verifyRes.summaryText}`,
+          ...councilLines,
+        ].join('\n'),
+      });
+    }
 
     const commentPrefix = isDraft ? formatMentionPrefix(config) : '';
     if (ideaRecord.issueNumber) {
-      postIssueComment(
-        repoCfg.repo,
-        ideaRecord.issueNumber,
-        dirs.tmp,
-        [
-          `${commentPrefix}✅ 4-AI 接力流水线已完成实现、独立审查与质量门禁${stackedOntoExistingPr ? `（已叠加到分叉 PR #${prNumber}，未合入主线）` : isDraft ? '（AEG 要求人工审批，已设为 Draft PR）' : '（独立分叉已就绪，等你审核后合并）'}。`,
-          ``,
-          `- **PR 链接**：${prUrl}`,
-          `- **分支**：\`${branchName}\` → \`${defaultBranch}\``,
-          `- **独立验证**：${verifyRes.summaryText}`,
-          `- **代码审查**：${ideaRecord.codeReviewSummary}`,
-        ].join('\n'),
-      );
+      try {
+        postIssueComment(
+          repoCfg.repo,
+          ideaRecord.issueNumber,
+          dirs.tmp,
+          [
+            `${AUTOPILOT_BOT_MARKER}`,
+            `${commentPrefix}✅ 自动化流水线已完成多模型协同、独立验证与交叉审查${stackedOntoExistingPr ? `（已叠加到分叉 PR #${prNumber}，未合入主线）` : isDraft ? '（AEG 要求人工审批，已设为 Draft PR）' : '（独立分叉已就绪，等你审核后合并）'}。`,
+            ``,
+            `- **PR 链接**：${prUrl}`,
+            `- **分支**：\`${branchName}\` → \`${defaultBranch}\``,
+            `- **独立验证**：${verifyRes.summaryText}`,
+            `- **代码审查**：${ideaRecord.codeReviewSummary}`,
+            ...councilLines,
+          ].join('\n'),
+        );
+      } catch (commentErr) {
+        console.warn(`[idea-pipeline] Non-fatal PR comment error: ${commentErr?.message || commentErr}`);
+      }
     }
 
     if (isDraft) {
@@ -1522,19 +1869,20 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
     return { ok: false, error: err.message };
   } finally {
     if (wtPath) {
-      teardownWorktree(repoCfg, wtPath, bootstrapState);
+      teardownWorktreeFn(repoCfg, wtPath, bootstrapState);
     }
   }
 }
 
 /**
- * Execute the 4-AI Idea-to-PR pipeline end-to-end while holding the worker lock.
+ * Execute the Idea-to-PR pipeline end-to-end while holding the worker lock (unless already held by autopilot).
  */
-export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, effort = null }) {
+export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, effort = null, lockAlreadyHeld = false }) {
   const ideaStorePath = path.join(dirs.state, 'ideas.json');
   const lockPath = path.join(dirs.state, 'worker.lock');
-  const allowedActor = String(config.allowedActor || '').trim().toLowerCase();
-  let repoCfg = (config.repos || []).find((r) => r.repo === ideaRecord.repo);
+  const allowedActor = String(config.allowedActor || config.project?.owner || 'qiezixin-peng').trim().toLowerCase();
+  const targetSlugLower = String(ideaRecord.repo || '').trim().toLowerCase();
+  let repoCfg = (config.repos || []).find((r) => String(r?.repo || '').trim().toLowerCase() === targetSlugLower);
   if (!repoCfg) {
     const slug = String(ideaRecord.repo || '').trim();
     const owner = slug.split('/')[0] || '';
@@ -1563,6 +1911,9 @@ export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, 
       ),
     };
   } else {
+    if (repoCfg.enabled === false || repoCfg.dashboardOnly || repoCfg.readOnly || repoCfg.canPush === false) {
+      throw new Error(`Repo disabled or read-only in config: ${repoCfg.repo}`);
+    }
     const owner = String(repoCfg.repo || '').split('/')[0] || '';
     const isCollaborator = Boolean(allowedActor && owner.toLowerCase() !== allowedActor);
     repoCfg = {
@@ -1574,7 +1925,9 @@ export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, 
     };
   }
 
-  acquireLock(lockPath);
+  if (!lockAlreadyHeld) {
+    acquireLock(lockPath);
+  }
   try {
     upsertIdeaRecord(ideaStorePath, ideaRecord);
 
@@ -1643,12 +1996,15 @@ export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, 
       priority = specResult.priority;
     } else {
       if (ideaRecord.issueNumber) {
-        editIssueLabels(repoCfg.repo, ideaRecord.issueNumber, {
+        safeEditIssueLabels(repoCfg.repo, ideaRecord.issueNumber, {
           remove: ['status:blocked', 'status:triage'],
           add: ['status:in-progress'],
-          existingLabels: ['status:blocked', 'status:triage'],
         });
-        trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'In Progress', [issueType, priority]);
+        if (ideaRecord.issueNodeId) {
+          trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'In Progress', [issueType, priority]);
+        } else if (ideaRecord.projectItemId) {
+          syncIdeaProjectCard({ config, ideaRecord, statusName: 'In Progress' });
+        }
       }
       if (ideaRecord.clarification) {
         ideaRecord.specReviewerNotes = [ideaRecord.specReviewerNotes, `用户补充决策: ${ideaRecord.clarification}`]
@@ -1681,7 +2037,9 @@ export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, 
     });
     return ideaRecord;
   } finally {
-    releaseLock(lockPath);
+    if (!lockAlreadyHeld) {
+      releaseLock(lockPath);
+    }
   }
 }
 

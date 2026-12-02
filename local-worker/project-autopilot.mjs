@@ -1,0 +1,762 @@
+#!/usr/bin/env node
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { acquireLock, ghJson, releaseLock } from './antigravity-worker.mjs';
+import { callFreePoolJsonMember } from './council-engine.mjs';
+import {
+  buildUpdatedDraftBody,
+  isFreePoolCouncilEnabled,
+  loadIdeasStore,
+  runIdeaPipeline,
+} from './idea-pipeline.mjs';
+import { notifyIfBlocked } from './notifier.mjs';
+import {
+  convertDraftItemToRepoIssue,
+  deriveProjectStage,
+  loadProjectMetadata,
+  setProjectItemFields,
+  syncAllReposToProject,
+  updateProjectDraftIssue,
+} from './project-sync.mjs';
+import { discoverAllRepos } from './repo-discovery.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const DRAFT_STATUS_MARKER = '<!-- autopilot-status -->';
+const AUTOPILOT_BOT_MARKER = '<!-- autopilot-bot -->';
+const INTERNAL_BOARD_CARD_RE = /<!--\s*(?:t3-thread|sync-branch):/;
+const OPT_OUT_LABELS = new Set(['no-ai', 'manual-only', 'status:triage']);
+const OPT_OUT_OR_ACTIVE_LABELS = new Set([
+  'no-ai',
+  'manual-only',
+  'status:triage',
+  'status:in-progress',
+  'status:waiting-review',
+  'status:blocked',
+]);
+
+export function sha256Text(text) {
+  return crypto.createHash('sha256').update(String(text || '').replace(/\r\n/g, '\n'), 'utf8').digest('hex');
+}
+
+export function hashDraftCard(title, body) {
+  return sha256Text(`${String(title || '').trim()}\n---\n${String(body || '').replace(/\r\n/g, '\n').trimEnd()}`);
+}
+
+/**
+ * Extract only the user-written portion of a Draft Issue body above the autopilot status marker.
+ */
+export function extractDraftUserText(rawBody) {
+  const s = String(rawBody || '');
+  const idx = s.indexOf(DRAFT_STATUS_MARKER);
+  return (idx >= 0 ? s.slice(0, idx) : s).replace(/\n---\s*$/, '').trim();
+}
+
+export function loadAutopilotState(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return { items: {} };
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? { items: parsed.items || {} } : { items: {} };
+  } catch {
+    return { items: {} };
+  }
+}
+
+export function saveAutopilotState(filePath, state) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify({ updatedAt: new Date().toISOString(), items: state?.items || {} }, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function choosePreferredCollision(candidates = [], config = {}) {
+  if (candidates.length === 1) return candidates[0];
+  const explicitSet = new Set((config?.repos || []).filter((r) => r.enabled !== false && !r.dashboardOnly).map((r) => r.repo.toLowerCase()));
+  const explicitHits = candidates.filter((c) => explicitSet.has(c.repo.toLowerCase()));
+  if (explicitHits.length === 1) return explicitHits[0];
+
+  const actor = String(config?.allowedActor || 'qiezixin-peng').trim().toLowerCase();
+  const ownedHits = candidates.filter((c) => c.owner?.toLowerCase() === actor);
+  if (ownedHits.length === 1) return ownedHits[0];
+  return null;
+}
+
+function escapeRegExp(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Resolve which GitHub repository a Project #1 Draft Issue targets (`owner/repo`, `[repo]`, `#repo`, `repo:`, or free-pool fallback).
+ */
+export async function resolveDraftTargetRepo(
+  item,
+  discoveredRepos = [],
+  config = {},
+  { councilFn = callFreePoolJsonMember } = {},
+) {
+  const developable = (discoveredRepos || []).filter((r) => r.canDevelop !== false && r.canPush !== false && !r.isArchived);
+  const title = String(item?.title || '').trim();
+  const userBody = extractDraftUserText(item?.body || '');
+  const fullText = [title, userBody].filter(Boolean).join('\n');
+  const fullLower = fullText.toLowerCase();
+
+  // 1. Exact `owner/repo` slug anywhere in title or body
+  const exactHits = developable.filter((r) => fullLower.includes(r.repo.toLowerCase()));
+  if (exactHits.length === 1) {
+    return { ok: true, repoCfg: exactHits[0], matchedBy: 'full_slug' };
+  }
+  if (exactHits.length > 1) {
+    return {
+      ok: false,
+      error: `卡片同时提及了多个仓库（${exactHits.map((r) => r.repo).join('、')}），请保留唯一目标仓库标识。`,
+      candidates: exactHits.map((r) => r.repo),
+    };
+  }
+
+  // 2. Explicit tag/prefix patterns only (`[short]`, `【short】`, `#short`, leading `short:` / `short：`)
+  const tagMatchedByShort = new Map();
+  for (const r of developable) {
+    const shortName = String(r.shortName || r.repo.split('/').pop()).trim();
+    const escShort = escapeRegExp(shortName);
+    const re = new RegExp(
+      `(?:\\[${escShort}\\]|【${escShort}】|(?:^|\\s)#${escShort}(?=$|[\\s:：,，。；;])|^${escShort}\\s*[:：])`,
+      'i',
+    );
+    if (re.test(fullText)) {
+      const key = shortName.toLowerCase();
+      if (!tagMatchedByShort.has(key)) tagMatchedByShort.set(key, []);
+      tagMatchedByShort.get(key).push(r);
+    }
+  }
+  if (tagMatchedByShort.size === 1) {
+    const group = [...tagMatchedByShort.values()][0];
+    const picked = choosePreferredCollision(group, config);
+    if (picked) return { ok: true, repoCfg: picked, matchedBy: 'short_tag' };
+    return {
+      ok: false,
+      error: `短仓库名 "${group[0].shortName}" 存在多个属主分支（${group.map((g) => g.repo).join(' / ')}），请直接写完整 \`owner/repo\`。`,
+      candidates: group.map((g) => g.repo),
+    };
+  }
+  if (tagMatchedByShort.size > 1) {
+    const allMatched = [...tagMatchedByShort.values()].flat();
+    return {
+      ok: false,
+      error: `卡片同时匹配多个仓库（${allMatched.map((r) => r.repo).join('、')}），请用 \`[仓库名]\` 或 \`#仓库名\` 明确目标。`,
+      candidates: allMatched.map((r) => r.repo),
+    };
+  }
+
+  // 3. Aliases from config
+  const aliasHits = [];
+  for (const r of developable) {
+    for (const alias of Array.isArray(r.aliases) ? r.aliases : []) {
+      const a = String(alias || '').trim().toLowerCase();
+      if (a.length >= 2 && fullLower.includes(a)) {
+        aliasHits.push(r);
+        break;
+      }
+    }
+  }
+  if (aliasHits.length === 1) {
+    return { ok: true, repoCfg: aliasHits[0], matchedBy: 'alias' };
+  }
+
+  // 4. Optional free-pool council inference when user wrote a plain idea without prefix
+  if (isFreePoolCouncilEnabled(config) && fullText.trim() && typeof councilFn === 'function') {
+    const repoListText = developable.map((r) => `${r.repo} (${r.shortName || r.repo.split('/').pop()})`).join(', ');
+    const prompt = [
+      `# Match User Idea Card to Target GitHub Repository`,
+      `Available Repositories: ${repoListText}`,
+      ``,
+      `<CARD_TEXT>`,
+      fullText.slice(0, 1500),
+      `</CARD_TEXT>`,
+      ``,
+      `If one repository clearly matches, return JSON: {"repo":"owner/repo","confidence":"high","reason":"..."}. Otherwise return {"repo":null,"confidence":"low","reason":"..."}.`,
+    ].join('\n');
+    const cRes = await councilFn({ config, model: 'auto:smart', prompt, timeoutMs: 25000 });
+    const guessedSlug = String(cRes?.verdict?.repo || '').trim().toLowerCase();
+    const guessedConf = String(cRes?.verdict?.confidence || '').toLowerCase();
+    if (guessedSlug && guessedConf === 'high') {
+      const matched = developable.find((r) => r.repo.toLowerCase() === guessedSlug);
+      if (matched) return { ok: true, repoCfg: matched, matchedBy: 'council' };
+    }
+  }
+
+  return {
+    ok: false,
+    error: '未能识别这条卡片对应哪个仓库。请在标题或正文写明 `[仓库名]` 或 `#仓库名`（例如 `[ArtCooker] ...` 或 `#fanqie-collector ...`）。',
+    candidates: developable.slice(0, 12).map((r) => r.repo),
+  };
+}
+
+function defaultFetchIssueComments(repo, issueNumber) {
+  try {
+    const res = ghJson(
+      ['api', '--paginate', '--slurp', `repos/${repo}/issues/${issueNumber}/comments?per_page=100`],
+      { allowFailure: true },
+    );
+    return Array.isArray(res) ? res.flat() : [];
+  } catch {
+    return [];
+  }
+}
+
+function isAutopilotBotComment(comment) {
+  const login = String(comment?.user?.login || '').toLowerCase();
+  const body = String(comment?.body || '');
+  if (login.endsWith('[bot]')) return true;
+  if (body.includes(AUTOPILOT_BOT_MARKER)) return true;
+  const trimmed = body.trimStart();
+  return (
+    trimmed.startsWith('⚠️ AI 自动化流水线') ||
+    trimmed.startsWith('⚠️ AI 接力流水线') ||
+    trimmed.startsWith('✅ 4-AI 接力流水线') ||
+    trimmed.startsWith('✅ 自动化流水线已完成') ||
+    trimmed.startsWith('### 🌿 同分叉叠加提交')
+  );
+}
+
+/**
+ * Select actionable Project #1 `Blocked` resume items and fresh `Todo` items with strict `allowedActor` enforcement.
+ */
+export function selectActionableProjectItems(
+  projectMeta,
+  {
+    config = {},
+    discoveredRepos = [],
+    autopilotState = { items: {} },
+    fetchCommentsFn = defaultFetchIssueComments,
+  } = {},
+) {
+  const allowedActor = String(config.allowedActor || config.project?.owner || 'qiezixin-peng').trim().toLowerCase();
+  const stateItems = autopilotState?.items || {};
+  const openPrIssueNumbers = new Set();
+
+  for (const item of projectMeta?.items || []) {
+    if (item.itemType === 'PULL_REQUEST' && item.state === 'OPEN' && item.repo) {
+      const m = String(item.title || '').match(/#(\d+)/);
+      if (m) openPrIssueNumbers.add(`${item.repo.toLowerCase()}#${m[1]}`);
+    }
+  }
+
+  const resumes = [];
+  const todos = [];
+
+  for (const item of projectMeta?.items || []) {
+    if (!item || item.isArchived) continue;
+    if (item.itemType !== 'ISSUE' && item.itemType !== 'DRAFT_ISSUE') continue;
+    if (item.itemType === 'ISSUE' && String(item.state || '').toUpperCase() === 'CLOSED') continue;
+    if (INTERNAL_BOARD_CARD_RE.test(String(item.body || ''))) continue;
+
+    const actorLogin = String(
+      item.itemType === 'ISSUE' ? item.authorLogin || '' : item.creatorLogin || '',
+    )
+      .trim()
+      .toLowerCase();
+    if (!actorLogin || actorLogin !== allowedActor) continue;
+
+    const tracked = stateItems[item.id] || null;
+    const status = item.currentStatus || '';
+    const issueLabelSet = new Set((item.labels || []).map((l) => String(l).toLowerCase()));
+    const hasOptOutLabel = [...OPT_OUT_LABELS].some((lbl) => issueLabelSet.has(lbl));
+    const issueRepoCfg = item.repo
+      ? (discoveredRepos || []).find((r) => r.repo.toLowerCase() === String(item.repo || '').toLowerCase())
+      : null;
+
+    // 1. Check Blocked -> Resume triggers (comment reply on Issue, card edit on Draft, or user dragging back to Todo)
+    if (tracked && tracked.stage === 'blocked' && (status === 'Blocked' || status === 'Todo')) {
+      if (item.itemType === 'ISSUE' && item.repo && item.number) {
+        if (hasOptOutLabel || !issueRepoCfg || !issueRepoCfg.canDevelop || issueRepoCfg.canPush === false || issueRepoCfg.isArchived) {
+          continue;
+        }
+        const comments = fetchCommentsFn(item.repo, item.number) || [];
+        const blockedAtMs = Date.parse(tracked.blockedAt || '') || 0;
+        const watermarkId = Number(tracked.blockedCommentWatermarkId || 0);
+        const freshHumanComments = comments.filter((c) => {
+          if (isAutopilotBotComment(c)) return false;
+          const author = String(c?.user?.login || '').trim().toLowerCase();
+          if (author !== allowedActor) return false;
+          if (watermarkId > 0 && c?.id) {
+            return Number(c.id) > watermarkId;
+          }
+          const createdMs = Date.parse(c?.created_at || c?.updated_at || '') || 0;
+          return createdMs > blockedAtMs;
+        });
+        if (freshHumanComments.length > 0) {
+          const latest = freshHumanComments[freshHumanComments.length - 1];
+          resumes.push({
+            kind: 'resume',
+            item,
+            tracked,
+            clarification: String(latest.body || '').trim(),
+          });
+          continue;
+        }
+        if (status === 'Todo') {
+          resumes.push({
+            kind: 'resume',
+            item,
+            tracked,
+            clarification: '用户已将卡片拖回 Todo 确认继续执行',
+          });
+          continue;
+        }
+        continue;
+      }
+
+      if (item.itemType === 'DRAFT_ISSUE') {
+        const draftRepoCfg = tracked.repo
+          ? (discoveredRepos || []).find((r) => r.repo.toLowerCase() === String(tracked.repo).toLowerCase())
+          : null;
+        if (tracked.repo && draftRepoCfg && (!draftRepoCfg.canDevelop || draftRepoCfg.canPush === false || draftRepoCfg.isArchived)) {
+          continue;
+        }
+        const currentHash = hashDraftCard(item.title, item.body || '');
+        const bodyEdited = Boolean(tracked.blockedBodyHash && currentHash !== tracked.blockedBodyHash);
+        if (bodyEdited || status === 'Todo') {
+          resumes.push({
+            kind: 'resume',
+            item,
+            tracked,
+            clarification: bodyEdited ? extractDraftUserText(item.body || '') : '用户已将卡片拖回 Todo 确认继续执行',
+          });
+          continue;
+        }
+        continue;
+      }
+    }
+
+    // 2. Fresh Todo items
+    if (status !== 'Todo') continue;
+
+    if (item.itemType === 'ISSUE') {
+      const hasSkipLabel = [...OPT_OUT_OR_ACTIVE_LABELS].some((lbl) => issueLabelSet.has(lbl));
+      if (hasSkipLabel) continue;
+      if (item.repo && item.number && openPrIssueNumbers.has(`${item.repo.toLowerCase()}#${item.number}`)) {
+        continue;
+      }
+      if (tracked && (tracked.stage === 'pr_ready' || tracked.stage === 'in_progress')) {
+        continue;
+      }
+      if (!issueRepoCfg || !issueRepoCfg.canDevelop || issueRepoCfg.canPush === false || issueRepoCfg.isArchived) {
+        continue;
+      }
+      todos.push({ kind: 'todo', item, tracked, clarification: '' });
+      continue;
+    }
+
+    if (item.itemType === 'DRAFT_ISSUE') {
+      if (tracked && tracked.stage === 'blocked' && tracked.blockedBodyHash === hashDraftCard(item.title, item.body || '')) {
+        continue;
+      }
+      if (tracked && tracked.stage === 'pr_ready') {
+        continue;
+      }
+      todos.push({ kind: 'todo', item, tracked, clarification: '' });
+    }
+  }
+
+  return { resumes, todos };
+}
+
+/**
+ * Execute one autonomous poll-sync-develop tick against GitHub Project #1.
+ */
+export async function runAutopilotOnce(
+  config,
+  {
+    baseDir = __dirname,
+    maxItems = 2,
+    dryRun = false,
+    skipSync = false,
+    discoverReposFn = discoverAllRepos,
+    syncProjectFn = syncAllReposToProject,
+    loadProjectMetaFn = loadProjectMetadata,
+    setProjectFieldsFn = setProjectItemFields,
+    updateDraftFn = updateProjectDraftIssue,
+    convertDraftFn = convertDraftItemToRepoIssue,
+    fetchCommentsFn = defaultFetchIssueComments,
+    resolveDraftRepoFn = resolveDraftTargetRepo,
+    runIdeaPipelineFn = runIdeaPipeline,
+    notifyFn = notifyIfBlocked,
+  } = {},
+) {
+  const stateDir = path.join(baseDir, '.state');
+  const dirs = {
+    state: stateDir,
+    logs: path.join(stateDir, 'logs'),
+    briefs: path.join(stateDir, 'briefs'),
+    tmp: path.join(stateDir, 'tmp'),
+    worktrees: path.join(baseDir, '.worktrees'),
+  };
+  const lockPath = path.join(stateDir, 'worker.lock');
+  const autopilotStatePath = path.join(stateDir, 'autopilot-state.json');
+  const ideaStorePath = path.join(stateDir, 'ideas.json');
+
+  try {
+    acquireLock(lockPath);
+  } catch (err) {
+    if (/already running|lock/i.test(String(err?.message || ''))) {
+      return { ok: true, status: 'locked', message: err.message, processed: [] };
+    }
+    throw err;
+  }
+
+  try {
+    const discovery = await discoverReposFn(config, { baseDir });
+    const discoveredRepos = discovery?.repos || config?.repos || [];
+    const fullConfig = { ...config, repos: discoveredRepos };
+
+    let syncSummary = null;
+    if (!skipSync && !dryRun) {
+      try {
+        syncSummary = await syncProjectFn(fullConfig, { setupBoard: false });
+      } catch (syncErr) {
+        console.warn(`[project-autopilot] Board sync warning: ${syncErr?.message || syncErr}`);
+      }
+    }
+
+    const owner = config.project?.owner || config.allowedActor || 'qiezixin-peng';
+    const number = Number(config.project?.number ?? 1);
+    const projectMeta = loadProjectMetaFn(owner, number);
+    const autopilotState = loadAutopilotState(autopilotStatePath);
+    const existingIdeas = loadIdeasStore(ideaStorePath);
+
+    const { resumes, todos } = selectActionableProjectItems(projectMeta, {
+      config: fullConfig,
+      discoveredRepos,
+      autopilotState,
+      fetchCommentsFn,
+    });
+
+    const selectedQueue = [...resumes, ...todos].slice(0, Math.max(1, maxItems));
+    if (dryRun) {
+      return {
+        ok: true,
+        status: 'dry_run',
+        totalRepos: discoveredRepos.length,
+        resumesFound: resumes.length,
+        todosFound: todos.length,
+        queuePreview: selectedQueue.map((q) => ({
+          kind: q.kind,
+          itemId: q.item.id,
+          itemType: q.item.itemType,
+          repo: q.item.repo || '(Draft)',
+          number: q.item.number || null,
+          title: q.item.title,
+        })),
+      };
+    }
+
+    const processed = [];
+    for (const work of selectedQueue) {
+      const { item, tracked, clarification } = work;
+      let repoCfg = null;
+      let activeItemId = item.id;
+      let activeDraftId = item.draftIssueId || null;
+      let issueNumber = item.number || tracked?.issueNumber || null;
+      let issueUrl = item.url || tracked?.issueUrl || null;
+      let issueNodeId = item.contentId && item.itemType === 'ISSUE' ? item.contentId : tracked?.issueNodeId || null;
+      let rawDraftBody = item.itemType === 'DRAFT_ISSUE' ? extractDraftUserText(item.body || '') : '';
+
+      if (item.itemType === 'ISSUE') {
+        repoCfg = discoveredRepos.find((r) => r.repo.toLowerCase() === String(item.repo || '').toLowerCase());
+      } else {
+        const resolved = await resolveDraftRepoFn(item, discoveredRepos, fullConfig);
+        if (!resolved.ok) {
+          const warnBody = buildUpdatedDraftBody(
+            rawDraftBody,
+            `### ⚠️ Blocked（未识别目标仓库）\n\n${resolved.error}\n\n${
+              resolved.candidates?.length ? `- **可选参考**：${resolved.candidates.map((c) => `\`${c}\``).join('、')}\n` : ''
+            }\n> 修改标题/正文补充 \`[仓库名]\` 后拖回 \`Todo\`，后台会自动继续。`,
+          );
+          updateDraftFn({
+            projectMeta,
+            itemId: item.id,
+            draftIssueId: item.draftIssueId,
+            body: warnBody,
+            statusName: 'Blocked',
+          });
+          autopilotState.items[item.id] = {
+            ...(tracked || {}),
+            itemId: item.id,
+            stage: 'blocked',
+            blockedAt: new Date().toISOString(),
+            blockedBodyHash: hashDraftCard(item.title, warnBody),
+            updatedAt: new Date().toISOString(),
+          };
+          saveAutopilotState(autopilotStatePath, autopilotState);
+          notifyFn(fullConfig, dirs.state, {
+            eventType: 'blocked',
+            repo: owner,
+            issueNumber: 0,
+            title: item.title,
+            reason: resolved.error,
+            url: projectMeta.url,
+          });
+          processed.push({ itemId: item.id, stage: 'blocked', reason: resolved.error });
+          continue;
+        }
+        repoCfg = resolved.repoCfg;
+      }
+
+      if (!repoCfg || !repoCfg.canDevelop || repoCfg.canPush === false || repoCfg.isArchived) {
+        continue;
+      }
+
+      try {
+        // Convert Draft Issue -> real Repo Issue in-place whenever the target repo supports Issues
+        if (item.itemType === 'DRAFT_ISSUE' && repoCfg.hasIssues !== false) {
+          const converted = convertDraftFn({
+            projectMeta,
+            itemId: item.id,
+            repoSlug: repoCfg.repo,
+          });
+          activeItemId = converted.itemId || item.id;
+          activeDraftId = null;
+          issueNumber = converted.number;
+          issueUrl = converted.url;
+          issueNodeId = converted.issueId;
+        }
+
+        // Immediately mark Project #1 card as In Progress
+        const stageName = deriveProjectStage(repoCfg);
+        if (activeDraftId) {
+          const wipBody = buildUpdatedDraftBody(
+            rawDraftBody,
+            `### 🔵 In Progress（多模型自动接力研发中）\n- **目标仓库**：\`${repoCfg.repo}\``,
+          );
+          updateDraftFn({
+            projectMeta,
+            itemId: activeItemId,
+            draftIssueId: activeDraftId,
+            body: wipBody,
+            statusName: 'In Progress',
+            stageName,
+          });
+        } else {
+          setProjectFieldsFn({
+            projectMeta,
+            itemId: activeItemId,
+            statusName: 'In Progress',
+            stageName,
+          });
+        }
+
+        const prevIdea =
+          (tracked?.ideaId && existingIdeas.find((x) => x.id === tracked.ideaId)) ||
+          (issueNumber && existingIdeas.find((x) => x.repo === repoCfg.repo && x.issueNumber === issueNumber)) ||
+          null;
+
+        const userIdeaText =
+          item.itemType === 'DRAFT_ISSUE'
+            ? [item.title, rawDraftBody].filter(Boolean).join('\n\n')
+            : [item.title, item.body].filter(Boolean).join('\n\n');
+        const nextClarification =
+          prevIdea && item.itemType === 'DRAFT_ISSUE'
+            ? rawDraftBody && rawDraftBody !== prevIdea.rawDraftBody
+              ? rawDraftBody
+              : ''
+            : clarification || '';
+
+        const ideaRecord = prevIdea
+          ? {
+              ...prevIdea,
+              rawIdea: item.itemType === 'DRAFT_ISSUE' ? userIdeaText : prevIdea.rawIdea,
+              stage: 'queued',
+              clarification: [prevIdea.clarification, nextClarification].filter(Boolean).join('\n\n'),
+              blockedReason: null,
+              questionsForUser: [],
+              projectItemId: activeItemId,
+              draftIssueId: activeDraftId,
+              rawDraftBody: rawDraftBody || prevIdea.rawDraftBody || '',
+              repoMeta: {
+                ...(prevIdea.repoMeta || {}),
+                hasIssues: repoCfg.hasIssues,
+                canPush: repoCfg.canPush,
+                isCollaborator: repoCfg.isCollaborator,
+                useIsolatedClone: repoCfg.useIsolatedClone,
+                localPath: repoCfg.localPath,
+                defaultBranch: repoCfg.defaultBranch,
+                stage: repoCfg.stage,
+              },
+            }
+          : {
+              id: crypto.randomUUID(),
+              repo: repoCfg.repo,
+              rawIdea: userIdeaText,
+              clarification: clarification || '',
+              branchMode: 'auto',
+              targetBranch: null,
+              branchDecision: null,
+              branchDecisionResolved: false,
+              routeCandidates: [],
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              stage: 'queued',
+              currentStep: 0,
+              activeRole: '已从 Project #1 Todo 认领',
+              issueNumber,
+              issueUrl,
+              issueNodeId,
+              issuesDisabled: repoCfg.hasIssues === false,
+              projectItemId: activeItemId,
+              draftIssueId: activeDraftId,
+              rawDraftBody,
+              prNumber: null,
+              prUrl: null,
+              branch: null,
+              draft: false,
+              spec: null,
+              specReviewerNotes: null,
+              codeReviewSummary: null,
+              questionsForUser: [],
+              blockedReason: null,
+              modelTrace: {},
+              timeline: [],
+              repoMeta: {
+                hasIssues: repoCfg.hasIssues,
+                canPush: repoCfg.canPush,
+                isCollaborator: repoCfg.isCollaborator,
+                useIsolatedClone: repoCfg.useIsolatedClone,
+                localPath: repoCfg.localPath,
+                defaultBranch: repoCfg.defaultBranch,
+                stage: repoCfg.stage,
+              },
+            };
+
+        const result = await runIdeaPipelineFn({
+          config: fullConfig,
+          ideaRecord,
+          dirs,
+          effort: fullConfig.defaultEffort || null,
+          lockAlreadyHeld: true,
+        });
+
+        let blockedCommentWatermarkId = tracked?.blockedCommentWatermarkId || null;
+        if (result.stage === 'blocked' && result.issueNumber) {
+          const latestComments = fetchCommentsFn(repoCfg.repo, result.issueNumber) || [];
+          const maxId = latestComments.reduce((acc, c) => Math.max(acc, Number(c?.id || 0)), 0);
+          if (maxId > 0) blockedCommentWatermarkId = maxId;
+        }
+
+        autopilotState.items[activeItemId] = {
+          itemId: activeItemId,
+          ideaId: result.id,
+          repo: repoCfg.repo,
+          stage: result.stage,
+          issueNumber: result.issueNumber || null,
+          issueUrl: result.issueUrl || null,
+          issueNodeId: result.issueNodeId || null,
+          draftIssueId: activeDraftId,
+          blockedAt: result.stage === 'blocked' ? new Date().toISOString() : null,
+          blockedCommentWatermarkId,
+          blockedBodyHash:
+            result.stage === 'blocked' && activeDraftId
+              ? hashDraftCard(item.title, result.lastDraftBody || item.body || '')
+              : null,
+          prUrl: result.prUrl || null,
+          updatedAt: new Date().toISOString(),
+        };
+        saveAutopilotState(autopilotStatePath, autopilotState);
+
+        processed.push({
+          itemId: activeItemId,
+          ideaId: result.id,
+          repo: repoCfg.repo,
+          stage: result.stage,
+          prUrl: result.prUrl || null,
+        });
+      } catch (itemErr) {
+        const msg = String(itemErr?.message || itemErr).slice(0, 400);
+        console.warn(`[project-autopilot] Failed processing item ${activeItemId}: ${msg}`);
+        autopilotState.items[activeItemId] = {
+          ...(tracked || {}),
+          itemId: activeItemId,
+          repo: repoCfg?.repo || tracked?.repo || null,
+          stage: 'blocked',
+          issueNumber,
+          draftIssueId: activeDraftId,
+          blockedAt: new Date().toISOString(),
+          blockedBodyHash: activeDraftId ? hashDraftCard(item.title, item.body || '') : null,
+          updatedAt: new Date().toISOString(),
+        };
+        saveAutopilotState(autopilotStatePath, autopilotState);
+        processed.push({ itemId: activeItemId, repo: repoCfg?.repo || null, stage: 'error', reason: msg });
+      }
+    }
+
+    return {
+      ok: true,
+      status: 'completed',
+      totalRepos: discoveredRepos.length,
+      syncSummary,
+      resumesFound: resumes.length,
+      todosFound: todos.length,
+      processed,
+    };
+  } finally {
+    releaseLock(lockPath);
+  }
+}
+
+function parseCliArgs(argv) {
+  const opts = {
+    configPath: path.join(__dirname, 'repos.local.json'),
+    once: true,
+    dryRun: false,
+    skipSync: false,
+    maxItems: 2,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--once') opts.once = true;
+    else if (arg === '--dry-run') opts.dryRun = true;
+    else if (arg === '--skip-sync') opts.skipSync = true;
+    else if (arg === '--max-items' && i + 1 < argv.length) {
+      i += 1;
+      opts.maxItems = Math.max(1, Number.parseInt(argv[i], 10) || 2);
+    } else if (arg === '--config' && i + 1 < argv.length) {
+      i += 1;
+      opts.configPath = path.resolve(argv[i]);
+    } else if (arg === '--help' || arg === '-h') {
+      console.log('Usage: node local-worker/project-autopilot.mjs [--once] [--dry-run] [--skip-sync] [--max-items 2] [--config path]');
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown CLI argument: ${arg}`);
+    }
+  }
+  return opts;
+}
+
+const isEntryPoint = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(__filename);
+  }
+})();
+
+if (isEntryPoint) {
+  (async () => {
+    const opts = parseCliArgs(process.argv.slice(2));
+    const config = JSON.parse(fs.readFileSync(opts.configPath, 'utf8'));
+    const summary = await runAutopilotOnce(config, {
+      baseDir: __dirname,
+      maxItems: opts.maxItems,
+      dryRun: opts.dryRun,
+      skipSync: opts.skipSync,
+    });
+    console.log(JSON.stringify(summary, null, 2));
+  })().catch((err) => {
+    console.error(`[project-autopilot] ${err?.stack || err}`);
+    process.exitCode = 1;
+  });
+}

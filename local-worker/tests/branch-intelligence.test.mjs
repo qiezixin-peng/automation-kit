@@ -13,6 +13,7 @@ import {
   extractPrSummary,
   extractRouterVerdict,
   inspectLocalBranchDiff,
+  listUnmergedLocalRemoteBranches,
   parseGitNumstat,
 } from '../branch-intelligence.mjs';
 
@@ -236,4 +237,42 @@ test('decideBranchRoute handles empty short-circuit, stack, new, low-confidence,
   assert.equal(failRes.ok, false);
   assert.equal(failRes.action, 'ask');
   assert.equal(failRes.alternatives.length, 2);
+});
+
+test('listUnmergedLocalRemoteBranches queries refs/remotes/origin without trailing slash and returns timestamps and subjects', () => {
+  const seenCalls = [];
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bi-for-each-ref-'));
+  try {
+    const res = listUnmergedLocalRemoteBranches(tmpDir, 'main', {
+      runCommandFn: (_bin, args) => {
+        seenCalls.push(args);
+        if (args.includes('rev-parse')) {
+          return { ok: true, stdout: 'abc\n' };
+        }
+        if (args.includes('branch')) {
+          return { ok: true, stdout: '  origin/ai/idea-1\n' };
+        }
+        if (args.includes('for-each-ref')) {
+          assert.equal(args.includes('refs/remotes/origin'), true);
+          assert.equal(args.includes('refs/remotes/origin/'), false);
+          assert.equal(args.some((a) => a.includes('%x1f')), false);
+          return {
+            ok: true,
+            stdout: 'origin/ai/idea-1\t2026-12-02T10:00:00Z\tfeat: sample branch subject\n',
+          };
+        }
+        return { ok: false, stdout: '' };
+      },
+    });
+    assert.equal(seenCalls.some((a) => a.includes('for-each-ref')), true);
+    assert.deepEqual(res, [
+      {
+        branch: 'ai/idea-1',
+        updatedAt: '2026-12-02T10:00:00Z',
+        subject: 'feat: sample branch subject',
+      },
+    ]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

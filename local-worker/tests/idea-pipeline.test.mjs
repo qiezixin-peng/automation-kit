@@ -9,11 +9,13 @@ import {
   buildDeveloperBrief,
   buildRefinerBrief,
   buildSpecReviewerBrief,
+  buildUpdatedDraftBody,
   extractStructuredVerdict,
   invokeAgyJsonVerdict,
   loadIdeasStore,
   resolveTargetRepo,
   runBranchRouteRelay,
+  runDevAndCodeReviewRelay,
   upsertIdeaRecord,
 } from '../idea-pipeline.mjs';
 
@@ -307,6 +309,169 @@ test('runBranchRouteRelay transitions auto ideas cleanly to stack, new, or ask-b
     assert.equal(askRec.branchDecisionResolved, false);
     assert.equal(askRec.routeCandidates.length, 1);
     assert.equal(askRec.routeCandidates[0].branch, 'ai/issue-8');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('buildUpdatedDraftBody preserves user text cleanly across repeated status updates', () => {
+  const first = buildUpdatedDraftBody('[ArtCooker] 加一个批量导出按钮\n保留原有列表排序', '### 🔵 开发中');
+  assert.match(first, /\[ArtCooker\] 加一个批量导出按钮/);
+  assert.match(first, /保留原有列表排序/);
+  assert.match(first, /<!-- autopilot-status -->/);
+  assert.match(first, /🔵 开发中/);
+
+  const second = buildUpdatedDraftBody(first, '### 🟣 Waiting Review');
+  assert.equal((second.match(/<!-- autopilot-status -->/g) || []).length, 1);
+  assert.match(second, /保留原有列表排序/);
+  assert.doesNotMatch(second, /🔵 开发中/);
+  assert.match(second, /🟣 Waiting Review/);
+});
+
+test('runDevAndCodeReviewRelay runs multi-model failure diagnosis on pass 2+, stops on stagnation, and delivers PR on council approval', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relentless-loop-'));
+  const ideasPath = path.join(tmp, 'ideas.json');
+  const dirs = { state: tmp, logs: tmp, briefs: tmp, tmp, worktrees: tmp };
+  const cfg = {
+    allowedActor: 'qiezixin-peng',
+    notifications: { enabled: false },
+    providers: {
+      antigravity: { driver: 'agy', label: 'Antigravity', enabled: true, isSubscription: true },
+      freellmapi: { driver: 'openai-http', baseUrl: 'http://127.0.0.1:31415/v1', apiKey: 'sk-test', enabled: true, isFreePool: true },
+    },
+    pipeline: { maxFixRounds: 5, maxReviewRounds: 4 },
+  };
+  const repoCfg = { repo: 'GeojoL/ArtCooker', defaultBranch: 'main', hasIssues: false };
+
+  try {
+    // Scenario 1: Fail twice, pass after pass-2 multi-model diagnosis council, approve via L1 council review
+    let devInvocations = 0;
+    let diagCalls = 0;
+    let verifyPass = 0;
+    const ideaOk = {
+      id: 'relentless-ok-1',
+      repo: 'GeojoL/ArtCooker',
+      rawIdea: '支持一键导出列表',
+      stage: 'queued',
+      timeline: [],
+    };
+    const prCreatedArgs = [];
+
+    const okRes = await runDevAndCodeReviewRelay({
+      config: cfg,
+      repoCfg,
+      dirs,
+      ideaStorePath: ideasPath,
+      ideaRecord: ideaOk,
+      spec: {
+        title: 'feat(export): add batch export',
+        problem: 'Missing export',
+        proposedSolution: 'Add exporter helper',
+        acceptanceCriteria: ['exports JSON'],
+      },
+      issueType: 'type:feature',
+      priority: 'priority:p2',
+      setupWorktreeFn: () => ({ wtPath: tmp, branchName: 'ai/idea-relentless', defaultBranch: 'main', isStacked: false }),
+      bootstrapWorktreeFn: () => ({ createdJunctions: [], createdVenvDir: null }),
+      teardownWorktreeFn: () => {},
+      getChangedFilesFn: () => ['src/export.js'],
+      verifyWorktreeFn: () => {
+        verifyPass += 1;
+        if (verifyPass <= 2) {
+          return { ok: false, kind: 'tests', summaryText: `FAIL #${verifyPass}: missing edge guard` };
+        }
+        return { ok: true, kind: 'aeg', summaryText: 'AEG L1 passed', aeg: { riskLevel: 'L1' } };
+      },
+      failureDiagnosisFn: async () => {
+        diagCalls += 1;
+        return {
+          ok: true,
+          diagnoses: [{ family: 'nemotron', model: 'nemotron-3.5-lightning', rootCause: 'Null array input' }],
+          summaryText: '### 会诊\n- 根因：Null array input',
+        };
+      },
+      codeReviewCouncilFn: async () => ({
+        verdict: 'APPROVE',
+        escalateToSubscription: false,
+        summary: '双模型跨家族审查通过',
+        issues: [],
+        participants: [
+          { role: '正确性/安全审查', family: 'nemotron', model: 'nemotron-3-ultra-550b' },
+          { role: '防飘逸一致性审计', family: 'mistral', model: 'mistral-small-3.2-24b' },
+        ],
+      }),
+      invokeAgentFn: async ({ briefFile }) => {
+        devInvocations += 1;
+        if (devInvocations === 3) {
+          assert.match(fs.readFileSync(briefFile, 'utf8'), /多模型故障联合会诊建议/);
+        }
+        return { ok: true, conversationId: 'conv-1', response: 'Fixed cleanly', providerLabel: 'Antigravity' };
+      },
+      runCommandFn: (bin, args) => {
+        if (bin === 'gh' && args[0] === 'pr' && args[1] === 'create') {
+          prCreatedArgs.push(args);
+          return { ok: true, stdout: 'https://github.com/GeojoL/ArtCooker/pull/99\n', stderr: '' };
+        }
+        if (bin === 'git' && args.includes('diff')) {
+          return { ok: true, stdout: `diff-v-${verifyPass}`, stderr: '' };
+        }
+        return { ok: true, stdout: '', stderr: '' };
+      },
+      ghJsonFn: () => ({ number: 99, id: 'PR_99' }),
+    });
+
+    assert.equal(okRes.ok, true);
+    assert.equal(diagCalls, 1);
+    assert.equal(devInvocations, 3);
+    assert.equal(ideaOk.stage, 'pr_ready');
+    assert.equal(ideaOk.prNumber, 99);
+    assert.equal(prCreatedArgs[0].includes('--head') && prCreatedArgs[0].includes('ai/idea-relentless'), true);
+
+    // Scenario 2: Stagnation guard stops loop if identical diff + identical error repeats twice consecutively after diagnosis
+    let stuckDevCalls = 0;
+    const ideaStuck = {
+      id: 'relentless-stuck-2',
+      repo: 'GeojoL/ArtCooker',
+      rawIdea: 'Fix stubborn bug',
+      stage: 'queued',
+      timeline: [],
+    };
+    const stuckRes = await runDevAndCodeReviewRelay({
+      config: cfg,
+      repoCfg,
+      dirs,
+      ideaStorePath: ideasPath,
+      ideaRecord: ideaStuck,
+      spec: { title: 'fix: stubborn', problem: 'p', proposedSolution: 's', acceptanceCriteria: [] },
+      issueType: 'type:bug',
+      priority: 'priority:p1',
+      setupWorktreeFn: () => ({ wtPath: tmp, branchName: 'ai/idea-stuck', defaultBranch: 'main', isStacked: false }),
+      bootstrapWorktreeFn: () => ({ createdJunctions: [], createdVenvDir: null }),
+      teardownWorktreeFn: () => {},
+      getChangedFilesFn: () => ['a.js'],
+      verifyWorktreeFn: () => ({ ok: false, kind: 'tests', summaryText: 'EXACT_SAME_ERROR' }),
+      failureDiagnosisFn: async () => ({
+        ok: true,
+        diagnoses: [{ family: 'qwen', model: 'qwen2.5-vl-72b', rootCause: 'Try X' }],
+        summaryText: 'Try X',
+      }),
+      invokeAgentFn: async () => {
+        stuckDevCalls += 1;
+        return { ok: true, conversationId: 'conv-stuck', response: 'No change', providerLabel: 'Antigravity' };
+      },
+      runCommandFn: (bin, args) => {
+        if (bin === 'git' && args.includes('diff')) {
+          return { ok: true, stdout: 'UNCHANGED_DIFF', stderr: '' };
+        }
+        return { ok: true, stdout: '', stderr: '' };
+      },
+    });
+
+    assert.equal(stuckRes.ok, false);
+    assert.equal(ideaStuck.stage, 'blocked');
+    assert.match(ideaStuck.blockedReason, /停止无效重试/);
+    // Pass 1 dev + fix 1 + fix 2 (diag) + fix 3 => stops on 2nd consecutive identical post-diag fingerprint (before hitting maxFixRounds=5)
+    assert.equal(stuckDevCalls < 6, true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
