@@ -8,430 +8,716 @@
     :root {
       color-scheme: dark light;
       --bg: #0b0e14;
-      --bg-elevated: #121722;
-      --card: #161c29;
-      --card-hover: #1d2536;
+      --surface: #121722;
+      --surface-2: #171e2c;
+      --surface-hover: #1e2738;
       --border: #253047;
-      --text: #e6ecf7;
-      --muted: #8b9bb4;
+      --border-soft: rgba(255, 255, 255, 0.07);
+      --text: #e8eef8;
+      --muted: #8a99b2;
       --primary: #3b82f6;
       --primary-hover: #2563eb;
       --green: #10b981;
       --green-bg: rgba(16, 185, 129, 0.14);
       --red: #ef4444;
-      --red-bg: rgba(239, 68, 68, 0.14);
+      --red-bg: rgba(239, 68, 68, 0.12);
       --amber: #f59e0b;
       --amber-bg: rgba(245, 158, 11, 0.14);
-      --purple: #a855f7;
-      --purple-bg: rgba(168, 85, 247, 0.14);
       --blue: #38bdf8;
-      --blue-bg: rgba(56, 189, 248, 0.14);
-      --radius: 10px;
+      --blue-bg: rgba(56, 189, 248, 0.12);
+      --radius: 12px;
+      --shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
       --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
 
     [data-theme="light"] {
-      --bg: #f4f6fa;
-      --bg-elevated: #ffffff;
-      --card: #ffffff;
-      --card-hover: #f8fafc;
-      --border: #dce3ee;
-      --text: #111827;
-      --muted: #5b677a;
+      --bg: #f6f7fb;
+      --surface: #ffffff;
+      --surface-2: #f8fafc;
+      --surface-hover: #f1f5f9;
+      --border: #e2e8f0;
+      --border-soft: rgba(15, 23, 42, 0.06);
+      --text: #0f172a;
+      --muted: #64748b;
       --green-bg: rgba(16, 185, 129, 0.12);
-      --red-bg: rgba(239, 68, 68, 0.1);
+      --red-bg: rgba(239, 68, 68, 0.08);
       --amber-bg: rgba(245, 158, 11, 0.12);
-      --purple-bg: rgba(168, 85, 247, 0.1);
       --blue-bg: rgba(56, 189, 248, 0.12);
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
     }
 
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 20px;
+      padding: 24px 20px 56px;
       background: var(--bg);
       color: var(--text);
       font-family: var(--font-sans);
-      line-height: 1.5;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
     }
     a { color: inherit; text-decoration: none; }
     a:hover { text-decoration: underline; }
-    .container { max-width: 1520px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
 
-    .topbar {
-      display: flex; flex-wrap: wrap; gap: 14px; align-items: center; justify-content: space-between;
-      background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius);
-      padding: 16px 20px;
-    }
-    .title-wrap h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
-    .sub-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-    .pill {
-      display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
-      border-radius: 999px; font-size: 12px; border: 1px solid var(--border);
-      background: var(--card); color: var(--muted);
-    }
-    .pill.ok { color: var(--green); background: var(--green-bg); border-color: transparent; }
-    .pill.warn { color: var(--amber); background: var(--amber-bg); border-color: transparent; }
-    .pill.err { color: var(--red); background: var(--red-bg); border-color: transparent; }
-    .pill.active { color: var(--blue); background: var(--blue-bg); border-color: transparent; }
-
-    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    select, button, .btn {
-      font: inherit; font-size: 13px; border-radius: 8px; border: 1px solid var(--border);
-      background: var(--card); color: var(--text); padding: 7px 12px; cursor: pointer;
-    }
-    button:hover, .btn:hover { background: var(--card-hover); text-decoration: none; }
-    button.primary { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
-    button.primary:hover { background: var(--primary-hover); }
-    button:disabled { opacity: 0.55; cursor: not-allowed; }
-
-    .kpi-grid {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px;
-    }
-    .kpi {
-      background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius);
-      padding: 14px 16px;
-    }
-    .kpi .label { font-size: 12px; color: var(--muted); }
-    .kpi .val { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
-
-    .section-head {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
-      margin-bottom: 10px;
-    }
-    .section-head h2 { margin: 0; font-size: 16px; font-weight: 650; }
-    .filter-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
-    .tab-btn {
-      padding: 4px 10px; font-size: 12px; border-radius: 999px;
-      border: 1px solid var(--border); background: var(--bg-elevated); color: var(--muted); cursor: pointer;
-    }
-    .tab-btn.active { background: var(--primary); border-color: var(--primary); color: #fff; }
-
-    .kanban {
-      display: grid; grid-template-columns: repeat(5, minmax(220px, 1fr)); gap: 12px; overflow-x: auto;
-    }
-    .col {
-      background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius);
-      padding: 12px; display: flex; flex-direction: column; gap: 10px; min-height: 220px;
-    }
-    .col-head {
-      display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 650;
-      padding-bottom: 8px; border-bottom: 1px solid var(--border);
-    }
-    .col-count {
-      font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--card); color: var(--muted);
-    }
-    .kcard {
-      background: var(--card); border: 1px solid var(--border); border-radius: 8px;
-      padding: 10px; display: flex; flex-direction: column; gap: 6px; transition: background 0.15s;
-    }
-    .kcard:hover { background: var(--card-hover); }
-    .kcard-title { font-size: 13px; font-weight: 600; word-break: break-word; }
-    .kcard-meta { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; font-size: 11px; }
-    .badge {
-      padding: 1px 6px; border-radius: 5px; font-size: 11px; border: 1px solid var(--border);
-      color: var(--muted); white-space: nowrap;
-    }
-    .badge.stage-dev { color: var(--blue); background: var(--blue-bg); border-color: transparent; }
-    .badge.stage-maint { color: var(--green); background: var(--green-bg); border-color: transparent; }
-    .badge.stage-collab { color: var(--amber); background: var(--amber-bg); border-color: transparent; }
-    .badge.stage-infra { color: var(--purple); background: var(--purple-bg); border-color: transparent; }
-    .badge.p0 { color: var(--red); background: var(--red-bg); border-color: transparent; font-weight: 600; }
-    .badge.p1 { color: var(--amber); background: var(--amber-bg); border-color: transparent; font-weight: 600; }
-    .badge.pr { color: var(--purple); background: var(--purple-bg); border-color: transparent; }
-
-    .repo-grid {
-      display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px;
-    }
-    .rcard {
-      background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius);
-      padding: 14px; display: flex; flex-direction: column; gap: 10px;
-    }
-    .rcard-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-    .rcard-name { font-size: 14px; font-weight: 650; word-break: break-all; }
-    .rcard-row {
-      display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted);
-    }
-    .status-dot { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
-    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--muted); }
-    .dot.success { background: var(--green); }
-    .dot.failure { background: var(--red); }
-    .dot.running { background: var(--amber); }
-
-    .bottom-grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; }
-    @media (max-width: 1024px) { .bottom-grid { grid-template-columns: 1fr; } }
-
-    .panel {
-      background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px;
-    }
-    .log-list { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto; }
-    .log-item {
-      background: var(--card); border: 1px solid var(--border); border-radius: 8px;
-      padding: 8px 10px; font-size: 12px;
-    }
-    .log-item pre, .console {
-      margin: 6px 0 0; font-family: var(--font-mono); font-size: 11px; white-space: pre-wrap;
-      word-break: break-word; color: var(--muted);
-    }
-    .console {
-      background: var(--card); border: 1px solid var(--border); border-radius: 8px;
-      padding: 10px; min-height: 150px; max-height: 260px; overflow-y: auto; color: var(--text);
-    }
-    .empty { font-size: 12px; color: var(--muted); padding: 12px 4px; text-align: center; }
-    details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); }
-    .dep-list { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px; }
-    .toast {
-      position: fixed; right: 20px; bottom: 20px; padding: 10px 14px; border-radius: 8px;
-      background: var(--bg-elevated); border: 1px solid var(--border); font-size: 13px;
-      box-shadow: 0 10px 25px rgba(0,0,0,0.35); display: none; z-index: 20;
-    }
-    .blocked-banner {
-      display: none;
-      background: var(--red-bg);
-      border: 1px solid rgba(239, 68, 68, 0.45);
-      border-radius: var(--radius);
-      padding: 12px 16px;
-      gap: 10px;
-      flex-direction: column;
-    }
-    .blocked-banner.visible { display: flex; }
-    .blocked-banner-title { font-size: 14px; font-weight: 700; color: var(--red); }
-    .blocked-links { display: flex; flex-wrap: wrap; gap: 8px; }
-    .idea-intake {
-      background: var(--bg-elevated);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 16px 20px;
+    .wrap {
+      max-width: 920px;
+      margin: 0 auto;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 24px;
     }
-    .idea-form-row {
+
+    /* Top navigation bar */
+    .topbar {
       display: flex;
       flex-wrap: wrap;
-      gap: 10px;
-      align-items: flex-start;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border-soft);
     }
-    .idea-textarea {
-      flex: 1 1 420px;
-      min-height: 62px;
-      resize: vertical;
+    .brand-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-title {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .chip:hover { background: var(--surface-hover); }
+    .chip.ok { color: var(--green); background: var(--green-bg); border-color: transparent; }
+    .chip.info { color: var(--blue); background: var(--blue-bg); border-color: transparent; }
+    .chip.warn { color: var(--amber); background: var(--amber-bg); border-color: transparent; }
+    .chip.err { color: var(--red); background: var(--red-bg); border-color: transparent; }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    button, .btn, select, input[type="text"], input[type="url"], input[type="password"] {
       font: inherit;
       font-size: 13px;
       border-radius: 8px;
       border: 1px solid var(--border);
-      background: var(--card);
+      background: var(--surface);
       color: var(--text);
-      padding: 9px 12px;
     }
-    .idea-side { display: flex; flex-direction: column; gap: 8px; min-width: 220px; }
-    .idea-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 12px; }
-    @media (max-width: 600px) { .idea-list { grid-template-columns: 1fr; } }
-    .icard {
-      background: var(--bg-elevated);
+    button, .btn {
+      padding: 6px 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover, .btn:hover { background: var(--surface-hover); text-decoration: none; }
+    button.primary, .btn.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+      font-weight: 600;
+    }
+    button.primary:hover, .btn.primary:hover { background: var(--primary-hover); }
+    button.ghost, .btn.ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--muted);
+      padding: 6px 9px;
+    }
+    button.ghost:hover, .btn.ghost:hover { background: var(--surface); color: var(--text); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    select { padding: 6px 10px; cursor: pointer; }
+    input[type="text"], input[type="url"], input[type="password"] { padding: 7px 10px; width: 100%; }
+
+    /* Shared cards & sections */
+    .card {
+      background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 14px;
+      padding: 20px;
+      box-shadow: var(--shadow);
+    }
+    .section {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .sec-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .sec-head h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .count-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 8px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    /* Zone 1: Hero Idea Composer */
+    .composer-card {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .composer-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .composer-head h2 { margin: 0; font-size: 16px; font-weight: 650; }
+    .composer-sub { font-size: 12px; color: var(--muted); }
+    .composer-textarea {
+      width: 100%;
+      min-height: 92px;
+      resize: vertical;
+      font: inherit;
+      font-size: 14px;
+      line-height: 1.6;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    .composer-textarea:focus { border-color: var(--primary); }
+    .composer-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .composer-foot select { min-width: 220px; }
+
+    /* Live running strip under composer */
+    .live-strip {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 13px;
+    }
+    .live-strip.visible { display: flex; }
+    .live-strip-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .dot-pulse {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--blue);
+      display: inline-block;
+      box-shadow: 0 0 0 3px var(--blue-bg);
+    }
+    .dot-pulse.success { background: var(--green); box-shadow: none; }
+    .dot-pulse.failed { background: var(--red); box-shadow: none; }
+    .console-box {
+      display: none;
+      margin: 0;
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      max-height: 220px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .console-box.open { display: block; }
+
+    /* Zone 2: Blocked Attention */
+    .blocked-card {
+      background: var(--red-bg);
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      border-radius: var(--radius);
+      padding: 16px;
       display: flex;
       flex-direction: column;
       gap: 10px;
     }
-    .icard.is-blocked { border-color: rgba(239, 68, 68, 0.55); }
-    .steps-bar { display: flex; flex-wrap: wrap; gap: 6px; }
-    .step-pill {
+    .blocked-title { font-size: 14px; font-weight: 650; color: var(--red); }
+    .blocked-meta { font-size: 13px; color: var(--text); }
+    .reply-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .reply-row input { flex: 1 1 260px; background: var(--surface); }
+
+    /* Zone 3: Waiting Review PR list */
+    .pr-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .pr-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 12px 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      transition: background 0.15s;
+    }
+    .pr-row:hover { background: var(--surface-hover); }
+    .pr-info {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .pr-repo {
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--font-mono);
+    }
+    .pr-title {
+      font-size: 14px;
+      font-weight: 600;
+      word-break: break-word;
+    }
+    .empty-state {
+      padding: 18px 16px;
+      border-radius: 10px;
+      border: 1px dashed var(--border);
+      text-align: center;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    /* Zone 4: Recent 4-AI Ideas */
+    .idea-cards {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .idea-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .idea-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .tag.done { color: var(--green); background: var(--green-bg); border-color: transparent; }
+    .tag.active { color: var(--blue); background: var(--blue-bg); border-color: transparent; }
+    .tag.blocked { color: var(--red); background: var(--red-bg); border-color: transparent; }
+    .idea-name { font-size: 15px; font-weight: 650; }
+    .stepper {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .step-item {
       padding: 3px 9px;
       border-radius: 999px;
       font-size: 11px;
       border: 1px solid var(--border);
       color: var(--muted);
-      background: var(--card);
+      background: var(--surface-2);
     }
-    .step-pill.done { color: var(--green); background: var(--green-bg); border-color: transparent; }
-    .step-pill.active { color: var(--blue); background: var(--blue-bg); border-color: transparent; font-weight: 600; }
-    .step-pill.blocked { color: var(--red); background: var(--red-bg); border-color: transparent; font-weight: 600; }
-    .reply-row { display: flex; gap: 8px; margin-top: 4px; }
-    .reply-input {
-      flex: 1;
-      font: inherit;
-      font-size: 12px;
-      padding: 6px 10px;
-      border-radius: 7px;
-      border: 1px solid var(--border);
-      background: var(--card);
-      color: var(--text);
-    }
-    .routing-panel { display: flex; flex-direction: column; gap: 12px; }
-    .routing-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    .step-item.done { color: var(--green); background: var(--green-bg); border-color: transparent; }
+    .step-item.active { color: var(--blue); background: var(--blue-bg); border-color: transparent; font-weight: 600; }
+    .step-item.blocked { color: var(--red); background: var(--red-bg); border-color: transparent; font-weight: 600; }
+    .idea-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
       gap: 10px;
-      align-items: end;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--muted);
     }
-    .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
-    .field input[type="text"], .field input[type="url"], .field input[type="password"] {
-      font: inherit; font-size: 13px; border-radius: 8px; border: 1px solid var(--border);
-      background: var(--card); color: var(--text); padding: 7px 10px; width: 100%;
+    details summary {
+      cursor: pointer;
+      font-size: 12px;
+      color: var(--muted);
+      user-select: none;
     }
-    .check-toggle {
-      display: inline-flex; align-items: center; gap: 7px; padding: 7px 10px;
-      border: 1px solid var(--border); border-radius: 8px; background: var(--card);
-      color: var(--text); font-size: 13px; cursor: pointer;
+    details summary:hover { color: var(--text); }
+    .timeline-box {
+      margin-top: 8px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--muted);
     }
-    .role-pills { display: flex; flex-wrap: wrap; gap: 7px; }
-    .role-pill {
-      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
-      border-radius: 8px; font-size: 12px; border: 1px solid var(--border);
-      background: var(--card); color: var(--text);
+
+    /* Slide-over Settings & Ops Drawer */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.48);
+      backdrop-filter: blur(3px);
+      display: none;
+      justify-content: flex-end;
+      z-index: 40;
     }
-    .role-pill.free { border-color: rgba(16, 185, 129, 0.45); background: var(--green-bg); }
-    .role-pill.sub { border-color: rgba(56, 189, 248, 0.45); background: var(--blue-bg); }
+    .drawer-backdrop.open { display: flex; }
+    .drawer {
+      width: min(500px, 100vw);
+      height: 100%;
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .drawer-head {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .drawer-head h2 { margin: 0; font-size: 16px; font-weight: 650; }
+    .drawer-tabs {
+      display: flex;
+      gap: 6px;
+      padding: 10px 20px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .dtab {
+      padding: 8px 12px;
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      background: transparent;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .dtab:hover { background: transparent; color: var(--text); }
+    .dtab.active { color: var(--primary); border-bottom-color: var(--primary); }
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px 20px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .tab-pane { display: none; flex-direction: column; gap: 14px; }
+    .tab-pane.active { display: flex; }
+    .field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--text);
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      cursor: pointer;
+    }
+    .role-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 8px;
+    }
+    .role-item {
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .role-item.free { border-color: rgba(16, 185, 129, 0.35); }
+    .role-item.sub { border-color: rgba(56, 189, 248, 0.35); }
+    .repo-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    .repo-table th, .repo-table td {
+      text-align: left;
+      padding: 8px 6px;
+      border-bottom: 1px solid var(--border-soft);
+    }
+    .repo-table th { color: var(--muted); font-weight: 600; }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+      background: var(--muted);
+    }
+    .dot.ok { background: var(--green); }
+    .dot.fail { background: var(--red); }
+    .dot.run { background: var(--amber); }
+
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      font-size: 13px;
+      display: none;
+      z-index: 60;
+    }
+
+    @media (max-width: 640px) {
+      body { padding: 14px 12px 44px; }
+      .pr-row { flex-direction: column; align-items: stretch; }
+      .composer-foot select { width: 100%; }
+    }
   </style>
 </head>
 <body>
-  <div class="container">
+  <div class="wrap">
+    <!-- Minimal Header -->
     <header class="topbar">
-      <div class="title-wrap">
-        <h1>个人研发与运维总控台</h1>
-        <div class="sub-pills" id="statusPills">
-          <span class="pill">加载状态中...</span>
-        </div>
+      <div class="brand-group">
+        <h1 class="brand-title">AI 研发助手</h1>
+        <button class="chip info" id="chipSub" title="点击切换当月主力订阅">主力 · 加载中</button>
+        <button class="chip" id="chipFree" title="点击设置 FreeLLMAPI 免费池">免费池 · 检测中</button>
       </div>
-      <div class="controls">
-        <select id="repoSelect" title="选择执行仓库">
-          <option value="">全部启用仓库</option>
-        </select>
-        <select id="modeSelect" title="执行模式">
-          <option value="all">全部 (implement + plan)</option>
-          <option value="implement">仅 ai:implement</option>
-          <option value="plan">仅 ai:plan</option>
-        </select>
-        <button id="btnDryRun">Dry Run 扫单</button>
-        <button id="btnRunWorker" class="primary">立即执行队列</button>
-        <button id="btnSyncBoard">同步云端看板</button>
-        <button id="btnRefresh">刷新数据</button>
-        <a class="btn" href="__CLOUD_PROJECT_URL__" target="_blank" rel="noreferrer">GitHub 总看板 ↗</a>
-        <button id="btnTheme" title="切换浅色/深色">主题</button>
+      <div class="nav-actions">
+        <button id="btnRefresh" class="ghost" title="立即从 GitHub 刷新">刷新</button>
+        <a class="btn ghost" href="__CLOUD_PROJECT_URL__" target="_blank" rel="noreferrer">GitHub ↗</a>
+        <button id="btnOpenSettings" class="ghost">设置</button>
+        <button id="btnTheme" class="ghost" title="切换浅色/深色">◐</button>
       </div>
     </header>
 
-    <section class="idea-intake">
-      <div class="section-head" style="margin-bottom:0;">
-        <h2>💬 丢一个想法（4-AI 自动细化 → 方案评审 → 开发测试 → 独立审查 → PR）</h2>
-        <span style="font-size:12px;color:var(--muted)">全流程静默推进，仅卡壳或高危 L4 时通知你</span>
+    <!-- Zone 1: Hero Idea Composer -->
+    <section class="card composer-card">
+      <div class="composer-head">
+        <h2>💬 说一个想法</h2>
+        <span class="composer-sub">AI 团队自动整理方案、写代码、跑验证、独立审查并建 PR；全程静默，只有卡壳时叫你</span>
       </div>
-      <div class="idea-form-row">
-        <textarea class="idea-textarea" id="ideaInput" placeholder="直接说大白话就行，例如：给 fanqie-collector 的 doctor --json 顺带输出当前版本号，方便排查环境"></textarea>
-        <div class="idea-side">
-          <select id="ideaRepoSelect" title="可选目标仓库">
-            <option value="">自动识别目标仓库（按名称/别名）</option>
-          </select>
-          <button id="btnSubmitIdea" class="primary">交给 AI 团队接力开发</button>
-        </div>
-      </div>
-    </section>
-
-    <section class="kpi-grid" id="kpiGrid"></section>
-
-    <section class="blocked-banner" id="blockedBanner">
-      <div class="blocked-banner-title" id="blockedBannerTitle">有任务受阻等待人工决策或输入</div>
-      <div class="blocked-links" id="blockedBannerLinks"></div>
-    </section>
-
-    <section id="ideasSection" style="display:none;">
-      <div class="section-head">
-        <h2>4-AI 接力流水线实时进度</h2>
-        <span style="font-size:12px;color:var(--muted)" id="ideasMeta"></span>
-      </div>
-      <div class="idea-list" id="ideaList"></div>
-    </section>
-
-    <section class="panel routing-panel" id="routingSection">
-      <div class="section-head" style="margin-bottom:0;">
-        <h2>🧠 模型分层路由与主力订阅切换</h2>
-        <span style="font-size:12px;color:var(--muted)">核心开发/架构拍板走当月主力订阅 · 需求初稿/P2调研/常规审查/告警初诊走 FreeLLMAPI 免费池</span>
-      </div>
-      <div class="routing-grid">
-        <label class="field">
-          <span>当月主力订阅模型（按月无缝切换）</span>
-          <select id="subProviderSelect"></select>
-        </label>
-        <label class="field">
-          <span>FreeLLMAPI 本机网关地址（桌面版默认 31415）</span>
-          <input type="url" id="flBaseUrlInput" placeholder="http://127.0.0.1:31415/v1" />
-        </label>
-        <label class="field">
-          <span>FreeLLMAPI 统一 Key <span id="flKeyStatusBadge" style="color:var(--green)"></span></span>
-          <input type="password" id="flApiKeyInput" placeholder="粘贴桌面版 Copy Key（留空保持已存密钥）" autocomplete="off" />
-        </label>
-        <label class="field">
-          <span>FreeLLMAPI 路由策略</span>
-          <select id="flModelSelect">
-            <option value="auto:smart">auto:smart（优先高智商免费模型）</option>
-            <option value="auto:balanced">auto:balanced（稳定+速度均衡）</option>
-            <option value="auto:reliable">auto:reliable（优先最高可用率）</option>
-            <option value="auto:fast">auto:fast（优先极速响应）</option>
-            <option value="auto">auto（按你在桌面端排的 Fallback 链）</option>
-          </select>
-        </label>
-        <label class="check-toggle">
-          <input type="checkbox" id="flEnabledCheckbox" />
-          <span>启用 FreeLLMAPI 免费池分流</span>
-        </label>
-        <div class="controls">
-          <button id="btnProbeFreeLlmApi">探测连通</button>
-          <button id="btnSaveModelSettings" class="primary">保存配置</button>
-        </div>
-      </div>
-      <div style="font-size:12px;color:var(--muted)" id="flProbeStatus">等待探测 FreeLLMAPI 状态...</div>
-      <div class="role-pills" id="roleRoutingPills"></div>
-    </section>
-
-    <section>
-      <div class="section-head">
-        <h2>AI 研发与运维流水线看板</h2>
-        <div class="filter-tabs" id="stageTabs">
-          <button class="tab-btn active" data-stage="all">全部</button>
-          <button class="tab-btn" data-stage="dev">开发中</button>
-          <button class="tab-btn" data-stage="maintenance">维护中</button>
-          <button class="tab-btn" data-stage="collab">协作仓</button>
-          <button class="tab-btn" data-stage="infra">底座</button>
-        </div>
-      </div>
-      <div class="kanban" id="kanbanBoard"></div>
-    </section>
-
-    <section>
-      <div class="section-head">
-        <h2>全仓库实时健康墙</h2>
-        <span style="font-size:12px;color:var(--muted)" id="generatedTime"></span>
-      </div>
-      <div class="repo-grid" id="repoGrid"></div>
-    </section>
-
-    <section class="bottom-grid">
-      <div class="panel">
-        <div class="section-head">
-          <h2>本机 Antigravity 调度日志</h2>
-          <span style="font-size:12px;color:var(--muted)">来自 local-worker/.state/logs</span>
-        </div>
-        <div class="log-list" id="logList"></div>
-      </div>
-      <div class="panel">
-        <div class="section-head">
-          <h2>实时触发控制台</h2>
-          <span style="font-size:12px;color:var(--muted)" id="jobStatusBadge">空闲</span>
-        </div>
-        <pre class="console" id="jobConsole">点击右上角“Dry Run 扫单”、“立即执行队列”或“同步云端看板”查看实时输出...</pre>
+      <textarea
+        class="composer-textarea"
+        id="ideaInput"
+        placeholder="直接写想做什么，例如：给 fanqie-collector 加上导出 JSON 摘要功能（支持 Ctrl+Enter 发送）"
+      ></textarea>
+      <div class="composer-foot">
+        <select id="ideaRepoSelect" title="选择或自动识别目标仓库">
+          <option value="">自动识别目标仓库</option>
+        </select>
+        <button id="btnSubmitIdea" class="primary">交给 AI 做</button>
       </div>
     </section>
 
-    <section class="panel">
-      <details id="depDetails">
-        <summary id="depSummary">Dependabot 自动依赖更新 PR（加载中...）</summary>
-        <div class="dep-list" id="depList"></div>
+    <!-- Slim Active Job Progress Strip -->
+    <div class="live-strip" id="liveJobStrip">
+      <div class="live-strip-top">
+        <span style="display:inline-flex;align-items:center;gap:8px;">
+          <span class="dot-pulse" id="liveJobDot"></span>
+          <strong id="liveJobLabel">正在执行...</strong>
+          <span style="color:var(--muted);font-size:12px;" id="liveJobState"></span>
+        </span>
+        <button class="ghost" id="btnToggleConsole" style="font-size:12px;">查看实时输出</button>
+      </div>
+      <pre class="console-box" id="jobConsole"></pre>
+    </div>
+
+    <!-- Zone 2: Blocked Items Needing Human Decision (hidden when empty) -->
+    <section class="section" id="blockedSection" style="display:none;">
+      <div class="sec-head">
+        <h2>⚠️ 等你拍板 <span class="count-pill" id="blockedCount">0</span></h2>
+      </div>
+      <div id="blockedList" style="display:flex;flex-direction:column;gap:10px;"></div>
+    </section>
+
+    <!-- Zone 3: PRs Ready for Manual Merge -->
+    <section class="section" id="reviewPrSection">
+      <div class="sec-head">
+        <h2>✅ 做完了，等你合并 <span class="count-pill" id="reviewPrCount">0</span></h2>
+      </div>
+      <div class="pr-list" id="reviewPrList">
+        <div class="empty-state">加载中...</div>
+      </div>
+      <details id="collabPrDetails" style="display:none;">
+        <summary id="collabPrSummary">协作仓待审 PR (0)</summary>
+        <div class="pr-list" id="collabPrList" style="margin-top:8px;"></div>
       </details>
     </section>
+
+    <!-- Zone 4: Recent 4-AI Idea Pipeline Runs (hidden when empty) -->
+    <section class="section" id="ideasSection" style="display:none;">
+      <div class="sec-head">
+        <h2>⚡ 最近的想法接力 <span class="count-pill" id="ideasCount">0</span></h2>
+      </div>
+      <div class="idea-cards" id="ideaList"></div>
+    </section>
+  </div>
+
+  <!-- Slide-over Settings & Maintenance Drawer -->
+  <div class="drawer-backdrop" id="settingsDrawer" aria-hidden="true">
+    <aside class="drawer" role="dialog" aria-label="设置与维护">
+      <div class="drawer-head">
+        <h2>设置与维护</h2>
+        <button class="ghost" id="btnCloseDrawer" aria-label="关闭设置">✕</button>
+      </div>
+      <div class="drawer-tabs">
+        <button class="dtab active" data-tab="models">模型与免费池</button>
+        <button class="dtab" data-tab="ops">仓库与维护</button>
+      </div>
+      <div class="drawer-body">
+        <!-- Tab 1: Model Routing & FreeLLMAPI -->
+        <div class="tab-pane active" id="pane-models">
+          <label class="field">
+            <span>当月主力订阅模型（核心方案评审、开发、高危终审）</span>
+            <select id="subProviderSelect"></select>
+          </label>
+
+          <label class="check-row">
+            <input type="checkbox" id="flEnabledCheckbox" />
+            <span>启用 FreeLLMAPI 免费池分流（非关键环节自动省主力额度）</span>
+          </label>
+
+          <div style="font-size:12px;color:var(--muted);" id="flProbeStatus">等待探测 FreeLLMAPI 状态...</div>
+
+          <label class="field">
+            <span>FreeLLMAPI 选模策略</span>
+            <select id="flModelSelect">
+              <option value="auto:smart">auto:smart（优先高智商免费模型）</option>
+              <option value="auto:balanced">auto:balanced（稳定+速度均衡）</option>
+              <option value="auto:reliable">auto:reliable（优先高可用率）</option>
+              <option value="auto:fast">auto:fast（优先极速响应）</option>
+              <option value="auto">auto（按桌面端 Fallback 链）</option>
+            </select>
+          </label>
+
+          <details>
+            <summary>连接与密钥设置 <span id="flKeyStatusBadge"></span></summary>
+            <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px;">
+              <label class="field">
+                <span>本机网关地址（默认 127.0.0.1:31415/v1）</span>
+                <input type="url" id="flBaseUrlInput" placeholder="http://127.0.0.1:31415/v1" />
+              </label>
+              <label class="field">
+                <span>FreeLLMAPI 统一 Key（留空保持已存密钥）</span>
+                <input type="password" id="flApiKeyInput" placeholder="粘贴 Copy Key（仅必要时更换）" autocomplete="off" />
+              </label>
+            </div>
+          </details>
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="btnProbeFreeLlmApi">探测连通</button>
+            <button id="btnSaveModelSettings" class="primary">保存配置</button>
+          </div>
+
+          <div style="margin-top:4px;">
+            <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">当前各环节分工预览</div>
+            <div class="role-grid" id="roleRoutingPills"></div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Repos Health & Maintenance -->
+        <div class="tab-pane" id="pane-ops">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <span class="tag" id="schedulerPill">定时巡检：检查中</span>
+            <span style="font-size:11px;color:var(--muted);" id="generatedTime"></span>
+          </div>
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="btnRunWorker" class="primary">立即检查待办 Issue</button>
+            <button id="btnSyncBoard">同步云端看板</button>
+          </div>
+
+          <div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">仓库健康状态</div>
+            <table class="repo-table">
+              <thead>
+                <tr>
+                  <th>仓库</th>
+                  <th>本地分支</th>
+                  <th>主干 CI</th>
+                </tr>
+              </thead>
+              <tbody id="repoTableBody"></tbody>
+            </table>
+          </div>
+
+          <details>
+            <summary>最近后台运行日志</summary>
+            <div class="timeline-box" id="logList">暂无运行日志</div>
+          </details>
+        </div>
+      </div>
+    </aside>
   </div>
 
   <div class="toast" id="toast"></div>
@@ -439,7 +725,6 @@
   <script>
     const CSRF_TOKEN = __DASHBOARD_CSRF_TOKEN__;
     let currentData = null;
-    let stageFilter = 'all';
     let jobPollTimer = null;
 
     function esc(s) {
@@ -454,269 +739,347 @@
       if (!iso) return '—';
       const d = new Date(iso);
       if (Number.isNaN(d.getTime())) return esc(iso);
-      return d.toLocaleString('zh-CN', { hour12: false });
+      return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
     }
 
     function showToast(msg) {
       const el = document.getElementById('toast');
       el.textContent = msg;
       el.style.display = 'block';
-      setTimeout(() => { el.style.display = 'none'; }, 3200);
+      clearTimeout(el._timer);
+      el._timer = setTimeout(() => { el.style.display = 'none'; }, 3200);
     }
 
-    function stageBadge(stage) {
-      if (stage === 'dev') return '<span class="badge stage-dev">开发中</span>';
-      if (stage === 'collab') return '<span class="badge stage-collab">协作仓</span>';
-      if (stage === 'infra') return '<span class="badge stage-infra">底座</span>';
-      return '<span class="badge stage-maint">维护中</span>';
+    function openDrawer(tab = 'models') {
+      const drawer = document.getElementById('settingsDrawer');
+      drawer.classList.add('open');
+      drawer.setAttribute('aria-hidden', 'false');
+      switchDrawerTab(tab);
     }
 
-    function runDot(run) {
-      if (!run) return '<span class="status-dot"><span class="dot"></span>未配置</span>';
-      if (run.status !== 'completed') return `<a href="${esc(run.url)}" target="_blank" class="status-dot"><span class="dot running"></span>运行中 ↗</a>`;
-      if (run.conclusion === 'success') return `<a href="${esc(run.url)}" target="_blank" class="status-dot"><span class="dot success"></span>通过 ↗</a>`;
-      return `<a href="${esc(run.url)}" target="_blank" class="status-dot"><span class="dot failure"></span>${esc(run.conclusion || '失败')} ↗</a>`;
+    function closeDrawer() {
+      const drawer = document.getElementById('settingsDrawer');
+      drawer.classList.remove('open');
+      drawer.setAttribute('aria-hidden', 'true');
     }
 
-    function matchesStage(itemStage) {
-      return stageFilter === 'all' || itemStage === stageFilter;
+    function switchDrawerTab(tab) {
+      document.querySelectorAll('.dtab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+      document.getElementById('pane-models').classList.toggle('active', tab === 'models');
+      document.getElementById('pane-ops').classList.toggle('active', tab === 'ops');
     }
 
-    function renderOverview(data) {
-      currentData = data;
-      document.getElementById('generatedTime').textContent = '更新于 ' + fmtTime(data.generatedAt);
-
-      const sched = data.scheduler || {};
-      const lock = data.workerLock || {};
-      const pills = [];
-      if (sched.exists) {
-        const cls = sched.state === 'Ready' ? 'ok' : sched.state === 'Running' ? 'active' : 'warn';
-        pills.push(`<span class="pill ${cls}">定时任务：${esc(sched.state)} | 下次巡检：${fmtTime(sched.nextRunTime)}</span>`);
-      } else {
-        pills.push('<span class="pill warn">定时任务：未注册</span>');
-      }
-      pills.push(lock.active
-        ? `<span class="pill active">主力 AI 正在处理任务 (PID ${esc(lock.pid)})</span>`
-        : '<span class="pill">Worker 空闲待命（0 额度消耗）</span>');
+    function renderTopChips(data) {
       const mr = data.modelRouting || {};
-      const flCfg = mr.providers?.freellmapi || {};
-      const subLabel = mr.providers?.[mr.activeSubscription]?.label || mr.activeSubscription || 'Antigravity';
-      pills.push(`<span class="pill active">主力订阅：${esc(subLabel)}</span>`);
+      const fl = mr.providers?.freellmapi || {};
       const flH = data.freeLlmApiHealth || {};
-      if (flH.reachable && flCfg.enabled) {
-        pills.push(`<span class="pill ok">FreeLLMAPI 已启用 (${esc(flH.modelCount || 0)} 模型)</span>`);
+      const subLabel = mr.providers?.[mr.activeSubscription]?.label || mr.activeSubscription || 'Antigravity';
+
+      const chipSub = document.getElementById('chipSub');
+      chipSub.textContent = `主力 · ${subLabel}`;
+
+      const chipFree = document.getElementById('chipFree');
+      chipFree.className = 'chip';
+      if (flH.reachable && fl.enabled) {
+        chipFree.classList.add('ok');
+        chipFree.textContent = `免费池 · 在线 (${flH.modelCount || 0} 模型)`;
       } else if (flH.reachable) {
-        pills.push(`<span class="pill warn">FreeLLMAPI 已运行（尚未开启分流）</span>`);
-      } else if (flCfg.enabled && flH.serverUp && !flH.authOk) {
-        pills.push('<span class="pill err">FreeLLMAPI Key 无效或缺失</span>');
-      } else if (flCfg.enabled) {
-        pills.push('<span class="pill err">FreeLLMAPI 未连接（请启动桌面版）</span>');
+        chipFree.classList.add('warn');
+        chipFree.textContent = '免费池 · 未启用';
+      } else if (fl.enabled && flH.serverUp && !flH.authOk) {
+        chipFree.classList.add('err');
+        chipFree.textContent = '免费池 · 密钥待检';
+      } else if (fl.enabled) {
+        chipFree.classList.add('err');
+        chipFree.textContent = '免费池 · 未启动';
       } else {
-        pills.push('<span class="pill">FreeLLMAPI 未启用</span>');
+        chipFree.textContent = '免费池 · 未开启';
       }
-      pills.push('<span class="pill">通知策略：仅 Blocked / 需人工决策提醒</span>');
-      document.getElementById('statusPills').innerHTML = pills.join('');
-      renderModelRoutingPanel(data.modelRouting, data.freeLlmApiHealth);
+    }
 
-      const blockedItems = data.kanban?.blocked || [];
-      const blockedBanner = document.getElementById('blockedBanner');
-      if (blockedItems.length > 0) {
-        blockedBanner.classList.add('visible');
-        document.getElementById('blockedBannerTitle').textContent = `需要人工决策或输入：当前有 ${blockedItems.length} 项处于 Blocked`;
-        document.getElementById('blockedBannerLinks').innerHTML = blockedItems.map((b) =>
-          `<a class="btn" href="${esc(b.url)}" target="_blank" rel="noreferrer">${esc(b.repo.split('/')[1])} #${esc(b.number)} · ${esc(b.title)} ↗</a>`,
-        ).join('');
-        document.title = `(!${blockedItems.length} 受阻) 个人研发与运维总控台`;
-      } else {
-        blockedBanner.classList.remove('visible');
+    function renderRepoSelector(data) {
+      const sel = document.getElementById('ideaRepoSelect');
+      const prev = sel.value;
+      const implRepos = (data.repos || []).filter(
+        (r) => r.enabled && !r.dashboardOnly && !r.readOnly && r.stage !== 'collab' && r.repo !== 'qiezixin-peng/ops-hub',
+      );
+      sel.innerHTML = '<option value="">自动识别目标仓库</option>' +
+        implRepos.map((r) => `<option value="${esc(r.repo)}">${esc(r.repo.split('/')[1] || r.repo)}</option>`).join('');
+      if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+    }
+
+    function renderBlockedSection(data) {
+      const ideas = data.ideas || [];
+      const blockedIdeas = ideas.filter((i) => i.stage === 'blocked' || i.stage === 'failed');
+      const blockedIdeaIssues = new Set(blockedIdeas.map((i) => `${i.repo}#${i.issueNumber}`).filter(Boolean));
+      const blockedIssues = (data.kanban?.blocked || []).filter((c) => !blockedIdeaIssues.has(`${c.repo}#${c.number}`));
+
+      const totalBlocked = blockedIdeas.length + blockedIssues.length;
+      const sec = document.getElementById('blockedSection');
+      const list = document.getElementById('blockedList');
+
+      if (totalBlocked === 0) {
+        sec.style.display = 'none';
         document.title = '个人研发与运维总控台';
+        return;
       }
 
-      const repoSel = document.getElementById('repoSelect');
-      const prevVal = repoSel.value;
-      const enabledRepos = (data.repos || []).filter((r) => r.enabled && !r.dashboardOnly);
-      repoSel.innerHTML = '<option value="">全部启用仓库</option>' +
-        enabledRepos.map((r) => `<option value="${esc(r.repo)}">${esc(r.repo)}</option>`).join('');
-      if ([...repoSel.options].some((o) => o.value === prevVal)) repoSel.value = prevVal;
+      sec.style.display = 'flex';
+      document.getElementById('blockedCount').textContent = String(totalBlocked);
+      document.title = `(${totalBlocked} 等你拍板) 个人研发与运维总控台`;
 
-      const ideaRepoSel = document.getElementById('ideaRepoSelect');
-      const prevIdeaRepo = ideaRepoSel.value;
-      const implRepos = enabledRepos.filter((r) => !r.readOnly && r.stage !== 'collab' && r.repo !== 'qiezixin-peng/ops-hub');
-      ideaRepoSel.innerHTML = '<option value="">自动识别目标仓库（按名称/别名）</option>' +
-        implRepos.map((r) => `<option value="${esc(r.repo)}">${esc(r.repo)}</option>`).join('');
-      if ([...ideaRepoSel.options].some((o) => o.value === prevIdeaRepo)) ideaRepoSel.value = prevIdeaRepo;
-
-      renderIdeas(data.ideas || []);
-
-      const totalRepos = (data.repos || []).length;
-      const ciPassCount = (data.repos || []).filter((r) => !r.ci || r.ci.conclusion === 'success').length;
-      const reviewCount = (data.kanban?.waiting_review || []).length;
-      const openIssueCount = (data.repos || []).reduce((acc, r) => acc + (r.openIssuesCount || 0), 0);
-      const alertCount = (data.repos || []).reduce((acc, r) => acc + (r.opsAlertCount || 0), 0);
-
-      document.getElementById('kpiGrid').innerHTML = [
-        { label: '纳入托管仓库', val: totalRepos, sub: `CI 正常 ${ciPassCount}/${totalRepos}` },
-        { label: '待 Review 队列', val: reviewCount },
-        { label: '活跃 Open Issue', val: openIssueCount },
-        { label: '未关闭运维告警', val: alertCount },
-        { label: 'Dependabot PR', val: (data.dependabotPrs || []).length },
-      ].map((k) => `<div class="kpi"><div class="label">${esc(k.label)}</div><div class="val">${esc(k.val)}</div></div>`).join('');
-
-      const colSpecs = [
-        { key: 'todo', title: 'Todo 待办 / 已出方案' },
-        { key: 'in_progress', title: 'In Progress 进行中' },
-        { key: 'waiting_review', title: 'Waiting Review 待合并' },
-        { key: 'blocked', title: 'Blocked 受阻' },
-        { key: 'done_recent', title: 'Done 近期已完成' },
-      ];
-
-      document.getElementById('kanbanBoard').innerHTML = colSpecs.map((spec) => {
-        const cards = (data.kanban?.[spec.key] || []).filter((c) => matchesStage(c.stage));
-        const body = cards.length
-          ? cards.map((c) => {
-              const pri = (c.labels || []).includes('priority:p0') ? '<span class="badge p0">P0</span>'
-                : (c.labels || []).includes('priority:p1') ? '<span class="badge p1">P1</span>' : '';
-              const kindBadge = c.kind === 'pr' ? '<span class="badge pr">PR</span>' : '<span class="badge">Issue</span>';
-              const extraLabels = (c.labels || [])
-                .filter((l) => l.startsWith('ai:') || l === 'type:ops' || l === 'type:feature' || l === 'type:bug')
-                .map((l) => `<span class="badge">${esc(l)}</span>`)
-                .join('');
-              return `<a class="kcard" href="${esc(c.url)}" target="_blank" rel="noreferrer">
-                <div class="kcard-meta">${stageBadge(c.stage)}${kindBadge}${pri}<span class="badge">${esc(c.repo.split('/')[1])} #${esc(c.number)}</span></div>
-                <div class="kcard-title">${esc(c.title)}</div>
-                <div class="kcard-meta">${extraLabels}</div>
-              </a>`;
-            }).join('')
-          : '<div class="empty">暂无条目</div>';
-        return `<div class="col"><div class="col-head"><span>${esc(spec.title)}</span><span class="col-count">${cards.length}</span></div>${body}</div>`;
-      }).join('');
-
-      const filteredRepos = (data.repos || []).filter((r) => matchesStage(r.stage));
-      document.getElementById('repoGrid').innerHTML = filteredRepos.map((r) => {
-        const dirtyTag = r.local.dirtyCount > 0
-          ? `<span class="badge" style="color:var(--amber)">本地未提交 ${r.local.dirtyCount} 个文件</span>`
-          : '<span class="badge">本地工作区干净</span>';
-        const ghUrl = `https://github.com/${r.repo}`;
-        return `<div class="rcard">
-          <div class="rcard-top">
-            <a class="rcard-name" href="${esc(ghUrl)}" target="_blank" rel="noreferrer">${esc(r.repo)} ↗</a>
-            ${stageBadge(r.stage)}
+      const htmlParts = [];
+      for (const item of blockedIdeas) {
+        const qs = (item.questionsForUser || []).length
+          ? `<div class="blocked-meta"><strong>需要确认：</strong>${esc(item.questionsForUser.join('；'))}</div>`
+          : '';
+        const issueBtn = item.issueUrl
+          ? `<a class="btn" href="${esc(item.issueUrl)}" target="_blank" rel="noreferrer">查看 Issue #${esc(item.issueNumber)} ↗</a>`
+          : '';
+        htmlParts.push(`<div class="blocked-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="blocked-title">${esc(item.repo.split('/')[1])} · ${esc(item.spec?.title || item.rawIdea)}</span>
+            ${issueBtn}
           </div>
-          <div class="rcard-row"><span>本地分支：<code>${esc(r.local.branch || '?')}</code></span>${dirtyTag}</div>
-          <div class="rcard-row"><span>主干 CI (${esc(r.defaultBranch)})</span>${runDot(r.ci)}</div>
-          <div class="rcard-row"><span>定时健康巡检</span>${runDot(r.health)}</div>
-          <div class="rcard-row">
-            <span>Issue: ${r.openIssuesCount} | 告警: ${r.opsAlertCount}</span>
-            <span>待审 PR: ${r.reviewPrsCount} | Deps: ${r.dependabotPrsCount}</span>
+          <div class="blocked-meta">卡点（${esc(item.activeRole || '流水线')}）：${esc(item.blockedReason || '等待你的指示')}</div>
+          ${qs}
+          <div class="reply-row">
+            <input type="text" id="reply-${esc(item.id)}" placeholder="输入你的决定，点恢复让 AI 接着跑..." />
+            <button class="primary" onclick="replyBlockedIdea('${esc(item.id)}')">回复并继续</button>
           </div>
-        </div>`;
-      }).join('');
+        </div>`);
+      }
 
-      const logs = data.recentRuns || [];
-      document.getElementById('logList').innerHTML = logs.length
-        ? logs.map((entry) => {
-            const detail = entry.results
-              ? JSON.stringify(entry.results)
-              : entry.selected
-                ? JSON.stringify(entry.selected)
-                : `检查 ${entry.checkedRepos?.length || 0} 仓, llmCalls=${entry.llmCalls ?? 0}`;
-            return `<div class="log-item">
-              <div style="display:flex;justify-content:space-between;gap:8px;">
-                <strong>${esc(entry.status)}</strong>
-                <span style="color:var(--muted)">${fmtTime(entry.timestamp)}</span>
-              </div>
-              <pre>${esc(detail)}</pre>
-            </div>`;
-          }).join('')
-        : '<div class="empty">暂无本地运行记录</div>';
+      for (const card of blockedIssues) {
+        htmlParts.push(`<div class="blocked-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div>
+              <div class="blocked-title">${esc(card.repo.split('/')[1])} #${esc(card.number)} · ${esc(card.title)}</div>
+              <div class="blocked-meta" style="margin-top:4px;color:var(--muted);">GitHub Issue 处于 Blocked 状态</div>
+            </div>
+            <a class="btn" href="${esc(card.url)}" target="_blank" rel="noreferrer">去 GitHub 处理 ↗</a>
+          </div>
+        </div>`);
+      }
 
-      const deps = (data.dependabotPrs || []).filter((d) => matchesStage(d.stage));
-      document.getElementById('depSummary').textContent = `Dependabot 自动依赖更新 PR（当前共 ${deps.length} 个，点击展开集中处理）`;
-      document.getElementById('depList').innerHTML = deps.length
-        ? deps.map((d) => `<a class="btn" href="${esc(d.url)}" target="_blank" rel="noreferrer">${esc(d.repo.split('/')[1])} #${esc(d.number)} · ${esc(d.title)} ↗</a>`).join('')
-        : '<div class="empty">暂无 Dependabot PR</div>';
+      list.innerHTML = htmlParts.join('');
+    }
 
-      updateJobPanel(data.activeJob);
+    function renderReviewPrs(data) {
+      const allWaiting = data.kanban?.waiting_review || [];
+      const prs = allWaiting.filter((c) => c.kind === 'pr');
+      const ownPrs = prs.filter((p) => p.stage !== 'collab');
+      const collabPrs = prs.filter((p) => p.stage === 'collab');
+
+      document.getElementById('reviewPrCount').textContent = String(ownPrs.length);
+      const listEl = document.getElementById('reviewPrList');
+
+      if (ownPrs.length === 0) {
+        listEl.innerHTML = '<div class="empty-state">暂无待合并 PR，想做新功能或修 Bug 在上方说一句就好。</div>';
+      } else {
+        listEl.innerHTML = ownPrs.map((pr) => `
+          <div class="pr-row">
+            <div class="pr-info">
+              <div class="pr-repo">${esc(pr.repo)} #${esc(pr.number)} · 更新于 ${fmtTime(pr.updatedAt)}</div>
+              <div class="pr-title">${esc(pr.title)}</div>
+            </div>
+            <a class="btn primary" href="${esc(pr.url)}" target="_blank" rel="noreferrer">去合并 ↗</a>
+          </div>
+        `).join('');
+      }
+
+      const collabDetails = document.getElementById('collabPrDetails');
+      if (collabPrs.length > 0) {
+        collabDetails.style.display = 'block';
+        document.getElementById('collabPrSummary').textContent = `协作仓库待审 PR (${collabPrs.length})`;
+        document.getElementById('collabPrList').innerHTML = collabPrs.map((pr) => `
+          <div class="pr-row">
+            <div class="pr-info">
+              <div class="pr-repo">${esc(pr.repo)} #${esc(pr.number)}</div>
+              <div class="pr-title">${esc(pr.title)}</div>
+            </div>
+            <a class="btn" href="${esc(pr.url)}" target="_blank" rel="noreferrer">查看 ↗</a>
+          </div>
+        `).join('');
+      } else {
+        collabDetails.style.display = 'none';
+      }
     }
 
     function renderIdeas(ideas) {
       const sec = document.getElementById('ideasSection');
       const list = document.getElementById('ideaList');
-      if (!Array.isArray(ideas) || ideas.length === 0) {
+      const rows = Array.isArray(ideas) ? ideas.slice(0, 6) : [];
+      if (rows.length === 0) {
         sec.style.display = 'none';
         return;
       }
-      sec.style.display = 'block';
-      document.getElementById('ideasMeta').textContent = `最近 ${ideas.length} 条想法接力记录`;
-      const labels = ['① 需求细化', '② 方案评审', '③ 自动开发', '④ 独立审查', '⑤ PR 待合并'];
 
-      list.innerHTML = ideas.slice(0, 8).map((item) => {
+      sec.style.display = 'flex';
+      document.getElementById('ideasCount').textContent = String(ideas.length);
+      const stepLabels = ['细化', '评审', '开发', '审查', 'PR'];
+
+      list.innerHTML = rows.map((item) => {
         const curStep = Number(item.currentStep || 1);
         const isBlocked = item.stage === 'blocked' || item.stage === 'failed';
         const isDone = item.stage === 'pr_ready';
-        const pills = labels.map((lbl, idx) => {
-          const stepNum = idx + 1;
+
+        const statusTag = isDone
+          ? '<span class="tag done">已完成 PR</span>'
+          : isBlocked
+            ? '<span class="tag blocked">等你拍板</span>'
+            : `<span class="tag active">${esc(item.activeRole || '处理中')}</span>`;
+
+        const stepsHtml = stepLabels.map((lbl, idx) => {
+          const n = idx + 1;
           let cls = '';
-          if (isDone || stepNum < curStep) cls = 'done';
-          else if (stepNum === curStep) cls = isBlocked ? 'blocked' : 'active';
-          return `<span class="step-pill ${cls}">${esc(lbl)}</span>`;
+          if (isDone || n < curStep) cls = 'done';
+          else if (n === curStep) cls = isBlocked ? 'blocked' : 'active';
+          return `<span class="step-item ${cls}">${n}. ${esc(lbl)}</span>`;
         }).join('');
 
-        const links = [
+        const linksHtml = [
           item.issueUrl ? `<a class="btn" href="${esc(item.issueUrl)}" target="_blank" rel="noreferrer">Issue #${esc(item.issueNumber)} ↗</a>` : '',
           item.prUrl ? `<a class="btn" href="${esc(item.prUrl)}" target="_blank" rel="noreferrer">PR #${esc(item.prNumber || '')}${item.draft ? ' (Draft)' : ''} ↗</a>` : '',
         ].filter(Boolean).join(' ');
 
-        const questions = (item.questionsForUser || []).length
-          ? `<div style="font-size:12px;color:var(--amber)">需要你决策：${esc(item.questionsForUser.join('；'))}</div>`
-          : '';
-        const blockedBox = isBlocked ? `
-          <div style="font-size:12px;color:var(--red)">卡点：${esc(item.blockedReason || '等待人工处理')}</div>
-          ${questions}
-          <div class="reply-row">
-            <input class="reply-input" id="reply-${esc(item.id)}" placeholder="直接在这里回复你的决定，点继续让 AI 接力跑完..." />
-            <button onclick="replyBlockedIdea('${esc(item.id)}')">回复并继续</button>
-          </div>` : '';
-
-        const timelineItems = (item.timeline || []).map((t) =>
+        const timelineHtml = (item.timeline || []).map((t) =>
           `<div>• <strong>${esc(t.role)}</strong> [${esc(t.status)}]: ${esc(t.summary)}</div>`,
         ).join('');
 
-        return `<div class="icard ${isBlocked ? 'is-blocked' : ''}">
-          <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">
-            <span class="badge">${esc(item.repo)}</span>
-            <span style="font-size:11px;color:var(--muted)">${fmtTime(item.updatedAt)}</span>
+        return `<div class="idea-card">
+          <div class="idea-top">
+            <span style="display:inline-flex;align-items:center;gap:8px;">
+              <span class="tag">${esc(item.repo.split('/')[1] || item.repo)}</span>
+              ${statusTag}
+            </span>
+            <span>${fmtTime(item.updatedAt)}</span>
           </div>
-          <div style="font-size:14px;font-weight:650;">${esc(item.spec?.title || item.rawIdea)}</div>
-          <div class="steps-bar">${pills}</div>
-          <div style="font-size:12px;color:var(--muted)">当前阶段：${esc(item.activeRole || item.stage)} ${links}</div>
-          ${blockedBox}
-          ${timelineItems ? `<details><summary>展开 4-AI 交接记录 (${(item.timeline || []).length})</summary><div style="margin-top:6px;font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px;">${timelineItems}</div></details>` : ''}
+          <div class="idea-name">${esc(item.spec?.title || item.rawIdea)}</div>
+          <div class="stepper">${stepsHtml}</div>
+          <div class="idea-foot">
+            <div>${timelineHtml ? `<details><summary>查看 4-AI 交接记录 (${item.timeline.length})</summary><div class="timeline-box">${timelineHtml}</div></details>` : ''}</div>
+            <div style="display:flex;gap:6px;">${linksHtml}</div>
+          </div>
         </div>`;
       }).join('');
     }
 
-    async function replyBlockedIdea(id) {
-      const input = document.getElementById(`reply-${id}`);
-      const reply = (input?.value || '').trim();
-      if (!reply) {
-        showToast('请先输入你的决定后再继续');
+    function updateFreeLlmProbeStatus(probe, flEnabled) {
+      const el = document.getElementById('flProbeStatus');
+      if (!el) return;
+      if (!probe) {
+        el.textContent = flEnabled ? 'FreeLLMAPI 已开启，可点击下方探测检查可用模型。' : '未启用免费池（安装 FreeLLMAPI 桌面版后勾选启用）。';
+        el.style.color = 'var(--muted)';
         return;
       }
-      await postAction(`/api/ideas/${encodeURIComponent(id)}/reply`, { reply });
-      if (input) input.value = '';
+      if (probe.reachable) {
+        const samples = (probe.sampleModels || []).slice(0, 4).join(', ');
+        el.textContent = `✅ FreeLLMAPI 已连通：共 ${probe.modelCount} 个模型可用${samples ? `（例如 ${samples}）` : ''}`;
+        el.style.color = 'var(--green)';
+      } else if (probe.serverUp && !probe.authOk) {
+        el.textContent = '⚠️ 网关已启动，但统一 Key 无效或缺失（请在托盘点 Copy Key 后填入）';
+        el.style.color = 'var(--amber)';
+      } else {
+        el.textContent = `ℹ️ ${probe.error || '未检测到 FreeLLMAPI 运行（此时任务会自动走主力订阅）'}`;
+        el.style.color = 'var(--muted)';
+      }
     }
 
-    function updateJobPanel(job) {
-      const badge = document.getElementById('jobStatusBadge');
+    function renderSettingsDrawer(data) {
+      const mr = data.modelRouting;
+      if (mr) {
+        const subSel = document.getElementById('subProviderSelect');
+        subSel.innerHTML = (mr.subscriptionOptions || [])
+          .map((o) => `<option value="${esc(o.id)}">${esc(o.label)}</option>`)
+          .join('');
+        if ([...subSel.options].some((o) => o.value === mr.activeSubscription)) {
+          subSel.value = mr.activeSubscription;
+        }
+
+        const fl = mr.providers?.freellmapi || {};
+        const urlInput = document.getElementById('flBaseUrlInput');
+        if (document.activeElement !== urlInput) {
+          urlInput.value = fl.baseUrl || 'http://127.0.0.1:31415/v1';
+        }
+        const modelSel = document.getElementById('flModelSelect');
+        const flModel = fl.model || 'auto:smart';
+        if (![...modelSel.options].some((o) => o.value === flModel)) {
+          const opt = document.createElement('option');
+          opt.value = flModel;
+          opt.textContent = flModel;
+          modelSel.appendChild(opt);
+        }
+        modelSel.value = flModel;
+        document.getElementById('flEnabledCheckbox').checked = Boolean(fl.enabled);
+
+        const keyBadge = document.getElementById('flKeyStatusBadge');
+        keyBadge.textContent = fl.hasApiKey ? `（已存: ${fl.apiKeyMasked}）` : '（未填 Key）';
+        keyBadge.style.color = fl.hasApiKey ? 'var(--green)' : 'var(--amber)';
+
+        updateFreeLlmProbeStatus(data.freeLlmApiHealth, Boolean(fl.enabled));
+
+        const resolved = mr.resolvedRoles || {};
+        document.getElementById('roleRoutingPills').innerHTML = Object.values(resolved).map((r) => {
+          const isFree = r.providerId === 'freellmapi';
+          const note = r.reason === 'free_pool_disabled' ? '（未启用，暂走主力）' : '';
+          return `<div class="role-item ${isFree ? 'free' : 'sub'}">
+            <strong>${esc(r.label)}</strong>
+            <span style="color:var(--muted);">${esc(r.providerLabel)}${r.model ? ` · ${esc(r.model)}` : ''} ${esc(note)}</span>
+          </div>`;
+        }).join('');
+      }
+
+      const sched = data.scheduler || {};
+      const schedPill = document.getElementById('schedulerPill');
+      schedPill.textContent = sched.exists
+        ? `定时巡检：${sched.state}（下次 ${fmtTime(sched.nextRunTime)}）`
+        : '定时巡检：未注册';
+      document.getElementById('generatedTime').textContent = `更新于 ${fmtTime(data.generatedAt)}`;
+
+      document.getElementById('repoTableBody').innerHTML = (data.repos || []).map((r) => {
+        const ciDot = !r.ci
+          ? '<span class="dot"></span> 未配置'
+          : r.ci.status !== 'completed'
+            ? '<span class="dot run"></span> 运行中'
+            : r.ci.conclusion === 'success'
+              ? '<span class="dot ok"></span> 通过'
+              : `<span class="dot fail"></span> ${esc(r.ci.conclusion || '失败')}`;
+        const localNote = r.local?.dirtyCount > 0 ? ` (${r.local.dirtyCount} 改)` : '';
+        return `<tr>
+          <td><a href="https://github.com/${esc(r.repo)}" target="_blank" rel="noreferrer">${esc(r.repo.split('/')[1] || r.repo)}</a></td>
+          <td style="font-family:var(--font-mono);">${esc(r.local?.branch || '?')}${esc(localNote)}</td>
+          <td>${ciDot}</td>
+        </tr>`;
+      }).join('');
+
+      const logs = data.recentRuns || [];
+      document.getElementById('logList').innerHTML = logs.length
+        ? logs.slice(0, 10).map((entry) =>
+            `<div><strong>${esc(entry.status)}</strong> · ${fmtTime(entry.timestamp)}</div>`,
+          ).join('')
+        : '暂无运行日志';
+    }
+
+    function updateJobStrip(job) {
+      const strip = document.getElementById('liveJobStrip');
+      const dot = document.getElementById('liveJobDot');
+      const label = document.getElementById('liveJobLabel');
+      const state = document.getElementById('liveJobState');
       const consoleEl = document.getElementById('jobConsole');
+
       if (!job) {
-        badge.textContent = '空闲';
+        strip.classList.remove('visible');
         return;
       }
-      badge.textContent = `${job.commandLabel} · ${job.status}`;
+
+      strip.classList.add('visible');
+      dot.className = 'dot-pulse' + (job.status === 'success' ? ' success' : job.status === 'failed' ? ' failed' : '');
+      label.textContent = job.commandLabel || '后台任务';
+      state.textContent = job.status === 'running' ? '正在执行...' : job.status === 'success' ? '已完成' : '执行结束';
       consoleEl.textContent = job.output || '任务启动中...';
       consoleEl.scrollTop = consoleEl.scrollHeight;
+
       if (job.status === 'running' && !jobPollTimer) {
         jobPollTimer = setInterval(pollActiveJob, 1500);
       } else if (job.status !== 'running' && jobPollTimer) {
@@ -726,13 +1089,30 @@
       }
     }
 
+    function renderOverview(data) {
+      currentData = data;
+      renderTopChips(data);
+      renderRepoSelector(data);
+      renderBlockedSection(data);
+      renderReviewPrs(data);
+      renderIdeas(data.ideas || []);
+      renderSettingsDrawer(data);
+      updateJobStrip(data.activeJob);
+    }
+
     async function pollActiveJob() {
       try {
         const res = await fetch('/api/actions/status');
         if (!res.ok) return;
         const data = await res.json();
-        if (Array.isArray(data.ideas)) renderIdeas(data.ideas);
-        updateJobPanel(data.activeJob);
+        if (Array.isArray(data.ideas)) {
+          renderIdeas(data.ideas);
+          if (currentData) {
+            currentData.ideas = data.ideas;
+            renderBlockedSection(currentData);
+          }
+        }
+        updateJobStrip(data.activeJob);
       } catch {
         // Ignore transient poll errors.
       }
@@ -742,147 +1122,13 @@
       try {
         const res = await fetch('/api/overview' + (forceRefresh ? '?refresh=1' : ''));
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        const data = await res.json();
-        renderOverview(data);
+        renderOverview(await res.json());
       } catch (err) {
         showToast('加载失败: ' + err.message);
       }
     }
 
-    async function postAction(endpoint, body = {}) {
-      try {
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Dashboard-Token': CSRF_TOKEN,
-          },
-          body: JSON.stringify(body),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          showToast(data.error || ('请求失败: HTTP ' + res.status));
-          return false;
-        }
-        showToast('已启动后台执行: ' + data.job.commandLabel);
-        if (data.idea) fetchOverview(false);
-        updateJobPanel(data.job);
-        return true;
-      } catch (err) {
-        showToast('触发失败: ' + err.message);
-        return false;
-      }
-    }
-
-    document.getElementById('stageTabs').addEventListener('click', (ev) => {
-      const btn = ev.target.closest('.tab-btn');
-      if (!btn) return;
-      stageFilter = btn.dataset.stage;
-      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-      if (currentData) renderOverview(currentData);
-    });
-
-    document.getElementById('btnRefresh').addEventListener('click', () => {
-      showToast('正在从 GitHub 刷新最新状态...');
-      fetchOverview(true);
-    });
-    document.getElementById('btnSyncBoard').addEventListener('click', () => {
-      postAction('/api/actions/sync-board');
-    });
-    document.getElementById('btnDryRun').addEventListener('click', () => {
-      postAction('/api/actions/run-worker', {
-        repo: document.getElementById('repoSelect').value,
-        mode: document.getElementById('modeSelect').value,
-        dryRun: true,
-        continuous: true,
-        maxIssues: 5,
-      });
-    });
-    document.getElementById('btnRunWorker').addEventListener('click', () => {
-      postAction('/api/actions/run-worker', {
-        repo: document.getElementById('repoSelect').value,
-        mode: document.getElementById('modeSelect').value,
-        dryRun: false,
-        continuous: true,
-        maxIssues: 3,
-      });
-    });
-    document.getElementById('btnSubmitIdea').addEventListener('click', async () => {
-      const input = document.getElementById('ideaInput');
-      const idea = (input.value || '').trim();
-      if (!idea) {
-        showToast('请先写一句话描述你的想法');
-        return;
-      }
-      const repo = document.getElementById('ideaRepoSelect').value;
-      const ok = await postAction('/api/ideas', { idea, repo });
-      if (ok) input.value = '';
-    });
-
-    function updateFreeLlmProbeStatus(probe, flEnabled) {
-      const el = document.getElementById('flProbeStatus');
-      if (!el) return;
-      if (!probe) {
-        el.textContent = flEnabled ? 'FreeLLMAPI 已开启，点击“探测连通”检查可用模型。' : '安装并启动 FreeLLMAPI 桌面版后，填入 Copy Key 并勾选启用即可生效。';
-        el.style.color = 'var(--muted)';
-        return;
-      }
-      if (probe.reachable) {
-        const samples = (probe.sampleModels || []).slice(0, 4).join(', ');
-        el.textContent = `✅ FreeLLMAPI 已连通：共检测到 ${probe.modelCount} 个可用模型${samples ? `（示例: ${samples}）` : ''}${flEnabled ? '' : ' — 请勾选“启用 FreeLLMAPI 免费池分流”并保存'}`;
-        el.style.color = 'var(--green)';
-      } else if (probe.serverUp && !probe.authOk) {
-        el.textContent = `⚠️ FreeLLMAPI 桌面端已在运行，但缺少/错误统一 Key（请在桌面端托盘点击 Copy Key 后粘贴到上方）`;
-        el.style.color = 'var(--amber)';
-      } else {
-        el.textContent = `ℹ️ ${probe.error || '未检测到运行中的 FreeLLMAPI（若暂不开启，所有任务会自动走当前主力订阅）'}`;
-        el.style.color = 'var(--muted)';
-      }
-    }
-
-    function renderModelRoutingPanel(mr, probe) {
-      if (!mr) return;
-      const subSel = document.getElementById('subProviderSelect');
-      const opts = mr.subscriptionOptions || [];
-      subSel.innerHTML = opts
-        .map((o) => `<option value="${esc(o.id)}">${esc(o.label)} (${esc(o.driver)})</option>`)
-        .join('');
-      if ([...subSel.options].some((o) => o.value === mr.activeSubscription)) {
-        subSel.value = mr.activeSubscription;
-      }
-
-      const fl = mr.providers?.freellmapi || {};
-      const urlInput = document.getElementById('flBaseUrlInput');
-      if (document.activeElement !== urlInput) {
-        urlInput.value = fl.baseUrl || 'http://127.0.0.1:31415/v1';
-      }
-      const modelSel = document.getElementById('flModelSelect');
-      const flModel = fl.model || 'auto:smart';
-      if (![...modelSel.options].some((o) => o.value === flModel)) {
-        const opt = document.createElement('option');
-        opt.value = flModel;
-        opt.textContent = flModel;
-        modelSel.appendChild(opt);
-      }
-      modelSel.value = flModel;
-      document.getElementById('flEnabledCheckbox').checked = Boolean(fl.enabled);
-
-      const keyBadge = document.getElementById('flKeyStatusBadge');
-      keyBadge.textContent = fl.hasApiKey ? `（已存: ${fl.apiKeyMasked}）` : '（未填 Key）';
-      keyBadge.style.color = fl.hasApiKey ? 'var(--green)' : 'var(--amber)';
-
-      updateFreeLlmProbeStatus(probe, Boolean(fl.enabled));
-
-      const pillsEl = document.getElementById('roleRoutingPills');
-      const resolved = mr.resolvedRoles || {};
-      pillsEl.innerHTML = Object.values(resolved).map((r) => {
-        const isFree = r.providerId === 'freellmapi';
-        const fallbackNote = r.reason === 'free_pool_disabled' ? '（未启用，暂走主力）' : r.reason === 'repo_forbids_free_pool' ? '（受保护仓，走主力）' : '';
-        return `<span class="role-pill ${isFree ? 'free' : 'sub'}"><strong>${esc(r.label)}</strong> → ${esc(r.providerLabel)}${r.model ? ` [${esc(r.model)}]` : ''} ${esc(fallbackNote)}</span>`;
-      }).join('');
-    }
-
-    async function postSettingsJson(endpoint, body = {}) {
+    async function postJson(endpoint, body = {}) {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: {
@@ -892,11 +1138,102 @@
         body: JSON.stringify(body),
       });
       const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
     }
+
+    async function submitIdea() {
+      const input = document.getElementById('ideaInput');
+      const idea = (input.value || '').trim();
+      if (!idea) {
+        showToast('先写一句话说明你想做什么');
+        return;
+      }
+      const repo = document.getElementById('ideaRepoSelect').value;
+      const btn = document.getElementById('btnSubmitIdea');
+      btn.disabled = true;
+      try {
+        const data = await postJson('/api/ideas', { idea, repo });
+        input.value = '';
+        showToast('已交给 AI 团队开始处理');
+        if (data.job) updateJobStrip(data.job);
+        fetchOverview(false);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    window.replyBlockedIdea = async function replyBlockedIdea(id) {
+      const input = document.getElementById(`reply-${id}`);
+      const reply = (input?.value || '').trim();
+      if (!reply) {
+        showToast('请先输入你的决定');
+        return;
+      }
+      try {
+        const data = await postJson(`/api/ideas/${encodeURIComponent(id)}/reply`, { reply });
+        if (input) input.value = '';
+        showToast('已恢复 AI 接力执行');
+        if (data.job) updateJobStrip(data.job);
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+
+    document.getElementById('btnSubmitIdea').addEventListener('click', submitIdea);
+    document.getElementById('ideaInput').addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        submitIdea();
+      }
+    });
+
+    document.getElementById('btnToggleConsole').addEventListener('click', () => {
+      document.getElementById('jobConsole').classList.toggle('open');
+    });
+
+    document.getElementById('btnRefresh').addEventListener('click', () => {
+      showToast('正在刷新状态...');
+      fetchOverview(true);
+    });
+
+    document.getElementById('chipSub').addEventListener('click', () => openDrawer('models'));
+    document.getElementById('chipFree').addEventListener('click', () => openDrawer('models'));
+    document.getElementById('btnOpenSettings').addEventListener('click', () => openDrawer('models'));
+    document.getElementById('btnCloseDrawer').addEventListener('click', closeDrawer);
+    document.getElementById('settingsDrawer').addEventListener('click', (e) => {
+      if (e.target.id === 'settingsDrawer') closeDrawer();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeDrawer();
+    });
+    document.querySelectorAll('.dtab').forEach((btn) => {
+      btn.addEventListener('click', () => switchDrawerTab(btn.dataset.tab));
+    });
+
+    document.getElementById('btnRunWorker').addEventListener('click', async () => {
+      try {
+        const data = await postJson('/api/actions/run-worker', { mode: 'all', continuous: true, maxIssues: 3, dryRun: false });
+        closeDrawer();
+        updateJobStrip(data.job);
+        showToast('已开始检查并执行待办 Issue');
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    document.getElementById('btnSyncBoard').addEventListener('click', async () => {
+      try {
+        const data = await postJson('/api/actions/sync-board', {});
+        closeDrawer();
+        updateJobStrip(data.job);
+        showToast('正在同步云端看板');
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
 
     document.getElementById('btnProbeFreeLlmApi').addEventListener('click', async () => {
       const btn = document.getElementById('btnProbeFreeLlmApi');
@@ -904,9 +1241,9 @@
       try {
         const baseUrl = document.getElementById('flBaseUrlInput').value.trim();
         const apiKey = document.getElementById('flApiKeyInput').value.trim();
-        const data = await postSettingsJson('/api/settings/test-freellmapi', { baseUrl, apiKey });
+        const data = await postJson('/api/settings/test-freellmapi', { baseUrl, apiKey });
         updateFreeLlmProbeStatus(data.probe, document.getElementById('flEnabledCheckbox').checked);
-        showToast(data.probe?.reachable ? `FreeLLMAPI 连通成功 (${data.probe.modelCount} 模型)` : (data.probe?.error || '未连通'));
+        showToast(data.probe?.reachable ? `已连通 FreeLLMAPI (${data.probe.modelCount} 模型)` : (data.probe?.error || '未连通'));
       } catch (err) {
         showToast('探测失败: ' + err.message);
       } finally {
@@ -923,21 +1260,19 @@
         const apiKey = document.getElementById('flApiKeyInput').value.trim();
         const model = document.getElementById('flModelSelect').value.trim();
         const enabled = document.getElementById('flEnabledCheckbox').checked;
-        const payload = {
-          activeSubscription,
-          freellmapi: { baseUrl, model, enabled },
-        };
+        const payload = { activeSubscription, freellmapi: { baseUrl, model, enabled } };
         if (apiKey) payload.freellmapi.apiKey = apiKey;
 
-        const data = await postSettingsJson('/api/settings/models', payload);
+        const data = await postJson('/api/settings/models', payload);
         document.getElementById('flApiKeyInput').value = '';
         if (currentData) {
           currentData.modelRouting = data.modelRouting;
           currentData.freeLlmApiHealth = data.freeLlmApiHealth;
+          renderTopChips(currentData);
+          renderSettingsDrawer(currentData);
         }
-        renderModelRoutingPanel(data.modelRouting, data.freeLlmApiHealth);
         fetchOverview(true);
-        showToast('模型路由与主力订阅设置已保存');
+        showToast('已保存配置');
       } catch (err) {
         showToast('保存失败: ' + err.message);
       } finally {
