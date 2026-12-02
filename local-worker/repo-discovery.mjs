@@ -209,7 +209,12 @@ export function mergeDiscoveredRepos(
     const localPath = overridePath || scannedPath || (hasManagedClone ? managedPath : '');
     const hasLocalClone = Boolean(localPath && fs.existsSync(localPath));
     const canPush = ghRepo.permissions?.push !== false;
-    const defaultCanDev = Boolean(isOwner && !isArchived && !isBackup && canPush);
+    const hasIssues = ghRepo.has_issues !== false;
+    const isCollaborator = !isOwner;
+    const useIsolatedClone = Boolean(
+      override?.useIsolatedClone || isCollaborator || shortName.toLowerCase() === 'automation-kit',
+    );
+    const defaultCanDev = Boolean(!isArchived && canPush);
     const defaultBranch = override?.defaultBranch || ghRepo.default_branch || 'main';
 
     const entry = override
@@ -223,6 +228,10 @@ export function mergeDiscoveredRepos(
           autoDiscovered: false,
           hasLocalClone,
           cloneTargetDir: managedPath,
+          canPush,
+          hasIssues,
+          isCollaborator,
+          useIsolatedClone,
           isPrivate: Boolean(ghRepo.private),
           isFork,
           isArchived,
@@ -239,7 +248,7 @@ export function mergeDiscoveredRepos(
             ? 'archived'
             : isBackup
               ? 'backup'
-              : !isOwner
+              : isCollaborator
                 ? 'collab'
                 : hasLocalClone
                   ? 'dev'
@@ -252,6 +261,10 @@ export function mergeDiscoveredRepos(
           autoDiscovered: true,
           hasLocalClone,
           cloneTargetDir: managedPath,
+          canPush,
+          hasIssues,
+          isCollaborator,
+          useIsolatedClone,
           isPrivate: Boolean(ghRepo.private),
           isFork,
           isArchived,
@@ -270,6 +283,7 @@ export function mergeDiscoveredRepos(
 
     const shortName = explicit.repo.split('/').pop();
     const owner = explicit.repo.split('/')[0];
+    const isCollaborator = explicit.isCollaborator ?? (owner.toLowerCase() !== allowedActor);
     const managedPath = path.join(managedReposDir, explicit.repo.replace('/', '--'));
     const hasManagedClone = fs.existsSync(path.join(managedPath, '.git'));
     const localPath = explicit.localPath || localCloneMap.get(key)?.localPath || (hasManagedClone ? managedPath : '');
@@ -284,17 +298,62 @@ export function mergeDiscoveredRepos(
       autoDiscovered: false,
       hasLocalClone,
       cloneTargetDir: managedPath,
+      canPush: explicit.canPush !== false,
+      hasIssues: explicit.hasIssues !== false,
+      isCollaborator,
+      useIsolatedClone: Boolean(
+        explicit.useIsolatedClone || isCollaborator || shortName.toLowerCase() === 'automation-kit',
+      ),
     };
     entry.canDevelop = computeCanDevelop(entry);
     merged.set(key, entry);
   }
 
+  if ((!Array.isArray(githubRepos) || githubRepos.length === 0) && localCloneMap instanceof Map) {
+    for (const [key, localEntry] of localCloneMap.entries()) {
+      if (merged.has(key)) continue;
+      const fullName = String(localEntry?.repo || '').trim();
+      if (!GITHUB_SLUG_RE.test(fullName)) continue;
+
+      const [owner, shortName] = fullName.split('/');
+      const isOwner = owner.toLowerCase() === allowedActor;
+      if (!isOwner) continue;
+
+      const managedPath = path.join(managedReposDir, fullName.replace('/', '--'));
+      const localPath = String(localEntry?.localPath || '').trim();
+      const hasLocalClone = Boolean(localPath && fs.existsSync(localPath));
+      const entry = {
+        repo: fullName,
+        shortName,
+        owner,
+        localPath,
+        defaultBranch: 'main',
+        stage: isBackupLikeRepoName(shortName) ? 'backup' : 'dev',
+        modes: ['plan', 'implement'],
+        bootstrap: 'none',
+        enabled: true,
+        readOnly: false,
+        dashboardOnly: false,
+        autoDiscovered: true,
+        hasLocalClone,
+        cloneTargetDir: managedPath,
+        canPush: true,
+        hasIssues: true,
+        isCollaborator: false,
+        useIsolatedClone: shortName.toLowerCase() === 'automation-kit',
+        isPrivate: false,
+        isFork: false,
+        isArchived: false,
+        updatedAt: '',
+        openIssuesHint: 0,
+      };
+      entry.canDevelop = computeCanDevelop(entry);
+      merged.set(key, entry);
+    }
+  }
+
   const results = [...merged.values()];
-  const rankOf = (r) => {
-    if (r.canDevelop && (r.hasLocalClone || Number(r.openIssuesHint || 0) > 0)) return 0;
-    if (r.canDevelop) return 1;
-    return 2;
-  };
+  const rankOf = (r) => (Number(r.openIssuesHint || 0) > 0 ? 0 : 1);
   results.sort((a, b) => {
     const rDiff = rankOf(a) - rankOf(b);
     if (rDiff !== 0) return rDiff;
@@ -305,7 +364,13 @@ export function mergeDiscoveredRepos(
   return results;
 }
 
-function ghFetchUserReposAsync() {
+const TRANSIENT_GH_ERROR_RE = /connectex|timeout|timed out|eof|reset|tls|dial tcp|socket|network|502|503|504/i;
+
+function isTransientGhError(errorText) {
+  return TRANSIENT_GH_ERROR_RE.test(String(errorText || ''));
+}
+
+function ghFetchUserReposOnce() {
   return new Promise((resolve) => {
     const endpoint = 'user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member';
     execFile(
@@ -337,26 +402,63 @@ function ghFetchUserReposAsync() {
   });
 }
 
-function buildMeta(repos, enabled, githubSynced, error = null) {
-  let ownedDevCount = 0;
+async function ghFetchUserReposAsync({ maxAttempts = 3, retryDelayMs = 1500 } = {}) {
+  let lastResult = { ok: false, repos: [], error: 'unknown error' };
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    lastResult = await ghFetchUserReposOnce();
+    if (lastResult.ok) return lastResult;
+    if (attempt < maxAttempts && isTransientGhError(lastResult.error)) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+      continue;
+    }
+    break;
+  }
+  return lastResult;
+}
+
+function readGithubReposDiskCache(cacheFilePath) {
+  try {
+    if (!cacheFilePath || !fs.existsSync(cacheFilePath)) return [];
+    const parsed = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8'));
+    return Array.isArray(parsed?.repos) ? parsed.repos : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeGithubReposDiskCache(cacheFilePath, repos) {
+  try {
+    if (!cacheFilePath || !Array.isArray(repos) || repos.length === 0) return;
+    fs.mkdirSync(path.dirname(cacheFilePath), { recursive: true });
+    const tmpPath = `${cacheFilePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify({ savedAt: new Date().toISOString(), repos }), 'utf8');
+    fs.renameSync(tmpPath, cacheFilePath);
+  } catch {
+    // Non-fatal cache write failure; live discovery result still succeeds.
+  }
+}
+
+function buildMeta(repos, enabled, githubSynced, error = null, { usingCachedRepos = false } = {}) {
+  let developableCount = 0;
+  let readOnlyCount = 0;
   let localCloneCount = 0;
   let cloudOnlyCount = 0;
   let collabCount = 0;
   for (const r of repos) {
     if (r.hasLocalClone) localCloneCount += 1;
-    if (r.canDevelop) {
-      ownedDevCount += 1;
-      if (!r.hasLocalClone) cloudOnlyCount += 1;
-    } else {
-      collabCount += 1;
-    }
+    else cloudOnlyCount += 1;
+    if (r.isCollaborator) collabCount += 1;
+    if (r.canDevelop) developableCount += 1;
+    else readOnlyCount += 1;
   }
   return {
     enabled,
     githubSynced,
+    usingCachedRepos: Boolean(usingCachedRepos),
     error,
     totalCount: repos.length,
-    ownedDevCount,
+    developableCount,
+    readOnlyCount,
     localCloneCount,
     cloudOnlyCount,
     collabCount,
@@ -369,7 +471,13 @@ function buildMeta(repos, enabled, githubSynced, error = null) {
  */
 export async function discoverAllRepos(
   config,
-  { forceRefresh = false, baseDir = __dirname, ghFetchReposFn = null, runCommandFn = runCommand } = {},
+  {
+    forceRefresh = false,
+    baseDir = __dirname,
+    cacheFilePath = null,
+    ghFetchReposFn = null,
+    runCommandFn = runCommand,
+  } = {},
 ) {
   const autoCfg = normalizeAutoDiscoverConfig(config, baseDir);
   if (!autoCfg.enabled) {
@@ -391,27 +499,41 @@ export async function discoverAllRepos(
 
   if (!forceRefresh && !ghFetchReposFn) {
     const cached = discoveryCache.get(cacheKey);
-    if (cached && Date.now() - cached.ts < autoCfg.ttlMs) {
+    if (cached && Date.now() < cached.expiresAt) {
       return cached.result;
     }
   }
 
+  const diskCachePath = cacheFilePath || path.join(baseDir, '.state', 'github-repos-cache.json');
   const ghRes = ghFetchReposFn ? await ghFetchReposFn() : await ghFetchUserReposAsync();
   const githubRepos = Array.isArray(ghRes) ? ghRes : Array.isArray(ghRes?.repos) ? ghRes.repos : [];
   const githubSynced = Array.isArray(ghRes) ? true : Boolean(ghRes?.ok);
   const ghError = Array.isArray(ghRes) ? null : ghRes?.error || null;
 
+  let effectiveGithubRepos = githubRepos;
+  let usingCachedRepos = false;
+  if (githubSynced && githubRepos.length > 0) {
+    writeGithubReposDiskCache(diskCachePath, githubRepos);
+  } else if (!githubSynced && githubRepos.length === 0) {
+    const cachedRepos = readGithubReposDiskCache(diskCachePath);
+    if (cachedRepos.length > 0) {
+      effectiveGithubRepos = cachedRepos;
+      usingCachedRepos = true;
+    }
+  }
+
   const localCloneMap = scanLocalGitClones(autoCfg.scanRoots, { maxDepth: 3, runCommandFn });
-  const repos = mergeDiscoveredRepos(config, githubRepos, localCloneMap, {
+  const repos = mergeDiscoveredRepos(config, effectiveGithubRepos, localCloneMap, {
     managedReposDir: autoCfg.managedReposDir,
   });
   const result = {
     repos,
-    meta: buildMeta(repos, true, githubSynced, ghError),
+    meta: buildMeta(repos, true, githubSynced, ghError, { usingCachedRepos }),
   };
 
   if (!ghFetchReposFn) {
-    discoveryCache.set(cacheKey, { ts: Date.now(), result });
+    const cacheTtlMs = githubSynced ? autoCfg.ttlMs : Math.min(autoCfg.ttlMs, 15_000);
+    discoveryCache.set(cacheKey, { expiresAt: Date.now() + cacheTtlMs, result });
   }
   return result;
 }
@@ -424,7 +546,7 @@ export function ensureLocalRepoClone(
   { managedReposDir = path.join(__dirname, '.repos'), runCommandFn = runCommand } = {},
 ) {
   const existingPath = String(repoCfg?.localPath || '').trim();
-  if (existingPath && fs.existsSync(path.join(existingPath, '.git'))) {
+  if (!repoCfg?.useIsolatedClone && existingPath && fs.existsSync(path.join(existingPath, '.git'))) {
     return existingPath;
   }
 

@@ -113,9 +113,21 @@ test('mergeDiscoveredRepos and discoverAllRepos classify own dev/cloud, collabor
         private: true,
         archived: false,
         fork: false,
+        has_issues: false,
         permissions: { push: true },
         open_issues_count: 5,
         updated_at: '2026-11-08T10:00:00Z',
+      },
+      {
+        full_name: 'org/read-only-mirror',
+        owner: { login: 'org' },
+        default_branch: 'main',
+        private: false,
+        archived: false,
+        fork: false,
+        permissions: { push: false },
+        open_issues_count: 0,
+        updated_at: '2026-11-01T10:00:00Z',
       },
       {
         full_name: 'qiezixin-peng/automation-kit',
@@ -135,12 +147,13 @@ test('mergeDiscoveredRepos and discoverAllRepos classify own dev/cloud, collabor
     ]);
 
     const merged = mergeDiscoveredRepos(config, githubRepos, localMap, { managedReposDir: path.join(tmpRoot, '.repos') });
-    assert.equal(merged.length, 5);
+    assert.equal(merged.length, 6);
 
     const ks = merged.find((r) => r.repo === 'qiezixin-peng/ks-pub');
     const tagger = merged.find((r) => r.repo === 'qiezixin-peng/music-tagger');
     const backup = merged.find((r) => r.repo === 'qiezixin-peng/zixin-backup');
     const collab = merged.find((r) => r.repo === 'GeojoL/codex-selector');
+    const roMirror = merged.find((r) => r.repo === 'org/read-only-mirror');
     const kit = merged.find((r) => r.repo === 'qiezixin-peng/automation-kit');
 
     assert.equal(ks.canDevelop, true);
@@ -151,13 +164,18 @@ test('mergeDiscoveredRepos and discoverAllRepos classify own dev/cloud, collabor
     assert.equal(tagger.hasLocalClone, false);
     assert.equal(tagger.stage, 'cloud');
 
-    assert.equal(backup.canDevelop, false);
-    assert.equal(backup.readOnly, true);
+    assert.equal(backup.canDevelop, true);
+    assert.equal(backup.readOnly, false);
     assert.equal(backup.stage, 'backup');
 
-    assert.equal(collab.canDevelop, false);
-    assert.equal(collab.readOnly, true);
+    assert.equal(collab.canDevelop, true);
+    assert.equal(collab.isCollaborator, true);
+    assert.equal(collab.hasIssues, false);
+    assert.equal(collab.useIsolatedClone, true);
     assert.equal(collab.stage, 'collab');
+
+    assert.equal(roMirror.canDevelop, false);
+    assert.equal(roMirror.readOnly, true);
 
     // Explicit config override wins
     assert.equal(kit.canDevelop, false);
@@ -169,14 +187,16 @@ test('mergeDiscoveredRepos and discoverAllRepos classify own dev/cloud, collabor
     });
     assert.equal(discovered.meta.enabled, true);
     assert.equal(discovered.meta.githubSynced, true);
-    assert.equal(discovered.meta.totalCount, 5);
-    assert.equal(discovered.meta.ownedDevCount, 2);
+    assert.equal(discovered.meta.totalCount, 6);
+    assert.equal(discovered.meta.developableCount, 4);
+    assert.equal(discovered.meta.readOnlyCount, 2);
+    assert.equal(discovered.meta.collabCount, 2);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 
-test('ensureLocalRepoClone returns existing clone, clones missing repo safely, and rejects bad slugs', () => {
+test('ensureLocalRepoClone returns existing clone, honors useIsolatedClone, clones missing repo safely, and rejects bad slugs', () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ensure-clone-'));
   const existing = path.join(tmpRoot, 'existing');
   const managed = path.join(tmpRoot, '.repos');
@@ -202,7 +222,113 @@ test('ensureLocalRepoClone returns existing clone, clones missing repo safely, a
     assert.deepEqual(calls[0].args.slice(0, 3), ['repo', 'clone', 'qiezixin-peng/music-tagger']);
     assert.equal(target, path.join(managed, 'qiezixin-peng--music-tagger'));
 
+    const isolatedTarget = ensureLocalRepoClone(
+      { repo: 'GeojoL/ArtCooker', localPath: existing, useIsolatedClone: true },
+      {
+        managedReposDir: managed,
+        runCommandFn: (bin, args) => {
+          calls.push({ bin, args });
+          fs.mkdirSync(path.join(args[3], '.git'), { recursive: true });
+          return { ok: true, stdout: '' };
+        },
+      },
+    );
+    assert.equal(isolatedTarget, path.join(managed, 'GeojoL--ArtCooker'));
+    assert.equal(calls.length, 2);
+
     assert.throws(() => ensureLocalRepoClone({ repo: '../evil' }, { managedReposDir: managed }), /非法/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('discoverAllRepos persists GitHub cache, falls back on transient fetch error, and surfaces standalone local clones', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'discover-cache-'));
+  const standaloneLocal = path.join(tmpRoot, 'standalone-repo');
+  fs.mkdirSync(path.join(standaloneLocal, '.git'), { recursive: true });
+
+  try {
+    const config = {
+      allowedActor: 'qiezixin-peng',
+      autoDiscover: { enabled: true, includeCollaborator: true, includeForks: true, includeArchived: false },
+      repos: [],
+    };
+    const githubRepos = [
+      {
+        full_name: 'qiezixin-peng/music-tagger',
+        owner: { login: 'qiezixin-peng' },
+        default_branch: 'main',
+        private: true,
+        archived: false,
+        fork: false,
+        has_issues: true,
+        permissions: { push: true },
+        open_issues_count: 1,
+        updated_at: '2026-12-01T10:00:00Z',
+      },
+      {
+        full_name: 'GeojoL/ArtCooker',
+        owner: { login: 'GeojoL' },
+        default_branch: 'main',
+        private: true,
+        archived: false,
+        fork: false,
+        has_issues: false,
+        permissions: { push: true },
+        open_issues_count: 0,
+        updated_at: '2026-11-30T10:00:00Z',
+      },
+    ];
+
+    const liveRes = await discoverAllRepos(config, {
+      baseDir: tmpRoot,
+      ghFetchReposFn: async () => ({ ok: true, repos: githubRepos, error: null }),
+    });
+    assert.equal(liveRes.meta.githubSynced, true);
+    assert.equal(liveRes.meta.usingCachedRepos, false);
+    assert.equal(liveRes.meta.totalCount, 2);
+    assert.equal(liveRes.meta.developableCount, 2);
+
+    const cacheFile = path.join(tmpRoot, '.state', 'github-repos-cache.json');
+    assert.equal(fs.existsSync(cacheFile), true);
+    const cacheJson = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    assert.equal(Array.isArray(cacheJson.repos), true);
+    assert.equal(cacheJson.repos.length, 2);
+
+    const fallbackRes = await discoverAllRepos(config, {
+      baseDir: tmpRoot,
+      forceRefresh: true,
+      ghFetchReposFn: async () => ({
+        ok: false,
+        repos: [],
+        error: 'dial tcp 198.18.1.12:443: connectex: A connection attempt failed',
+      }),
+    });
+    assert.equal(fallbackRes.meta.githubSynced, false);
+    assert.equal(fallbackRes.meta.usingCachedRepos, true);
+    assert.equal(fallbackRes.meta.totalCount, 2);
+    assert.equal(fallbackRes.meta.developableCount, 2);
+    assert.match(fallbackRes.meta.error || '', /connectex/);
+
+    const localMap = new Map([
+      ['qiezixin-peng/standalone-repo', { repo: 'qiezixin-peng/standalone-repo', localPath: standaloneLocal }],
+      ['diygod/rsshub', { repo: 'DIYgod/RSSHub', localPath: standaloneLocal }],
+    ]);
+    const offlineLocal = mergeDiscoveredRepos(config, [], localMap, {
+      managedReposDir: path.join(tmpRoot, '.repos'),
+    });
+    assert.equal(offlineLocal.length, 1);
+    assert.equal(offlineLocal[0].repo, 'qiezixin-peng/standalone-repo');
+    assert.equal(offlineLocal[0].canDevelop, true);
+    assert.equal(offlineLocal[0].hasLocalClone, true);
+    assert.equal(offlineLocal[0].useIsolatedClone, false);
+
+    const onlineWithForeignClone = mergeDiscoveredRepos(config, githubRepos, localMap, {
+      managedReposDir: path.join(tmpRoot, '.repos'),
+    });
+    assert.equal(onlineWithForeignClone.length, githubRepos.length);
+    assert.equal(onlineWithForeignClone.some((r) => r.repo === 'DIYgod/RSSHub'), false);
+    assert.equal(onlineWithForeignClone.some((r) => r.repo === 'qiezixin-peng/standalone-repo'), false);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

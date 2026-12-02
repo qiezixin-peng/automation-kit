@@ -232,6 +232,14 @@ test('isProtectedBranchName, isSafeTargetBranchName, and setupWorktree block mai
     } finally {
       teardownWorktree(repoCfg, stacked.wtPath, { createdJunctions: [], createdVenvDir: null });
     }
+
+    const issueLess = setupWorktree(repoCfg, wtDir, 'idea-abcd1234', 'implement');
+    try {
+      assert.equal(issueLess.branchName, 'ai/idea-abcd1234');
+      assert.equal(issueLess.isStacked, false);
+    } finally {
+      teardownWorktree(repoCfg, issueLess.wtPath, { createdJunctions: [], createdVenvDir: null });
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

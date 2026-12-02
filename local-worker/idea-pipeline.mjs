@@ -870,57 +870,81 @@ async function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, 
       : 'priority:p2';
 
     if (!ideaRecord.issueNumber) {
-      const issueBody = [
-        `## 原始想法`,
-        ``,
-        `> ${ideaRecord.rawIdea.replace(/\r?\n/g, '\n> ')}`,
-        ideaRecord.clarification ? `\n> 补充决策：${ideaRecord.clarification.replace(/\r?\n/g, ' ')}` : '',
-        ``,
-        `## AI 1 细化方案 & AI 2 评审要点`,
-        ``,
-        `- **问题与目标**：${spec.problem}`,
-        `- **实施方案**：${spec.proposedSolution}`,
-        `- **涉及文件**：${(spec.targetFiles || []).map((f) => `\`${f}\``).join('、') || '见实现 PR'}`,
-        `- **验收标准**：`,
-        ...(spec.acceptanceCriteria || []).map((c) => `  - [ ] ${c}`),
-        ideaRecord.specReviewerNotes ? `- **方案评审提醒**：${ideaRecord.specReviewerNotes}` : '',
-        ``,
-        `<!-- automation-kit:idea-id:${ideaRecord.id} -->`,
-      ]
-        .filter(Boolean)
-        .join('\n');
+      if (repoCfg.hasIssues === false) {
+        ideaRecord.issuesDisabled = true;
+        pushTimeline(
+          ideaStorePath,
+          ideaRecord,
+          '需求建单',
+          'skipped',
+          '该仓库未开启 GitHub Issues，跳过建 Issue 直接进入独立分叉开发',
+        );
+      } else {
+        const issueBody = [
+          `## 原始想法`,
+          ``,
+          `> ${ideaRecord.rawIdea.replace(/\r?\n/g, '\n> ')}`,
+          ideaRecord.clarification ? `\n> 补充决策：${ideaRecord.clarification.replace(/\r?\n/g, ' ')}` : '',
+          ``,
+          `## AI 1 细化方案 & AI 2 评审要点`,
+          ``,
+          `- **问题与目标**：${spec.problem}`,
+          `- **实施方案**：${spec.proposedSolution}`,
+          `- **涉及文件**：${(spec.targetFiles || []).map((f) => `\`${f}\``).join('、') || '见实现 PR'}`,
+          `- **验收标准**：`,
+          ...(spec.acceptanceCriteria || []).map((c) => `  - [ ] ${c}`),
+          ideaRecord.specReviewerNotes ? `- **方案评审提醒**：${ideaRecord.specReviewerNotes}` : '',
+          ``,
+          `<!-- automation-kit:idea-id:${ideaRecord.id} -->`,
+        ]
+          .filter(Boolean)
+          .join('\n');
 
-      fs.mkdirSync(dirs.tmp, { recursive: true });
-      const issueBodyFile = path.join(dirs.tmp, `idea-issue-${ideaRecord.id}.md`);
-      fs.writeFileSync(issueBodyFile, issueBody, 'utf8');
-      try {
-        const createdUrl = runCommand(
-          'gh',
-          [
-            'issue',
-            'create',
-            '--repo',
-            repoCfg.repo,
-            '--title',
-            String(spec.title || ideaRecord.rawIdea).slice(0, 120),
-            '--body-file',
-            issueBodyFile,
-            '--label',
-            issueType,
-            '--label',
-            priority,
-            '--label',
-            'status:in-progress',
-          ],
-          { timeoutMs: 60000 },
-        ).stdout.trim();
+        fs.mkdirSync(dirs.tmp, { recursive: true });
+        const issueBodyFile = path.join(dirs.tmp, `idea-issue-${ideaRecord.id}.md`);
+        fs.writeFileSync(issueBodyFile, issueBody, 'utf8');
+        try {
+          const createdUrl = runCommand(
+            'gh',
+            [
+              'issue',
+              'create',
+              '--repo',
+              repoCfg.repo,
+              '--title',
+              String(spec.title || ideaRecord.rawIdea).slice(0, 120),
+              '--body-file',
+              issueBodyFile,
+              '--label',
+              issueType,
+              '--label',
+              priority,
+              '--label',
+              'status:in-progress',
+            ],
+            { timeoutMs: 60000 },
+          ).stdout.trim();
 
-        const issueInfo = ghJson(['issue', 'view', createdUrl, '--json', 'number,url,id']);
-        ideaRecord.issueNumber = issueInfo.number;
-        ideaRecord.issueUrl = issueInfo.url;
-        ideaRecord.issueNodeId = issueInfo.id;
-      } finally {
-        fs.rmSync(issueBodyFile, { force: true });
+          const issueInfo = ghJson(['issue', 'view', createdUrl, '--json', 'number,url,id']);
+          ideaRecord.issueNumber = issueInfo.number;
+          ideaRecord.issueUrl = issueInfo.url;
+          ideaRecord.issueNodeId = issueInfo.id;
+        } catch (issueErr) {
+          if (/issues are disabled|410/i.test(String(issueErr?.message || issueErr))) {
+            ideaRecord.issuesDisabled = true;
+            pushTimeline(
+              ideaStorePath,
+              ideaRecord,
+              '需求建单',
+              'skipped',
+              '该仓库未开启 GitHub Issues，已自动跳过建单并直接推进独立分叉开发',
+            );
+          } else {
+            throw issueErr;
+          }
+        } finally {
+          fs.rmSync(issueBodyFile, { force: true });
+        }
       }
     } else {
       editIssueLabels(repoCfg.repo, ideaRecord.issueNumber, {
@@ -930,7 +954,9 @@ async function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, 
       });
     }
 
-    trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'In Progress', [issueType, priority]);
+    if (ideaRecord.issueNumber && ideaRecord.issueNodeId) {
+      trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'In Progress', [issueType, priority]);
+    }
     return { ok: true, spec, issueType, priority };
   } finally {
     teardownWorktree(repoCfg, wtPath, { createdJunctions: [], createdVenvDir: null });
@@ -945,8 +971,9 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
   let bootstrapState = { createdJunctions: [], createdVenvDir: null };
 
   try {
+    const workRef = ideaRecord.issueNumber || `idea-${ideaRecord.id.slice(0, 8)}`;
     const targetBranch = ideaRecord.branchMode === 'stack' && ideaRecord.targetBranch ? ideaRecord.targetBranch : null;
-    const setup = setupWorktree(repoCfg, dirs.worktrees, ideaRecord.issueNumber, 'implement', { targetBranch });
+    const setup = setupWorktree(repoCfg, dirs.worktrees, workRef, 'implement', { targetBranch });
     wtPath = setup.wtPath;
     const branchName = setup.branchName;
     const defaultBranch = setup.defaultBranch;
@@ -963,7 +990,7 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
     fs.mkdirSync(dirs.briefs, { recursive: true });
     const devBrief = buildDeveloperBrief({
       repo: repoCfg.repo,
-      issueNumber: ideaRecord.issueNumber,
+      issueNumber: workRef,
       spec,
       riskNotes: ideaRecord.specReviewerNotes,
       worktreePath: wtPath,
@@ -1093,7 +1120,7 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
       writeWorktreeDiffSnapshot(wtPath, changedFiles, diffFilePath);
       const revBrief = buildCodeReviewerBrief({
         repo: repoCfg.repo,
-        issueNumber: ideaRecord.issueNumber,
+        issueNumber: workRef,
         spec,
         diffFilePath,
         changedFiles,
@@ -1222,7 +1249,7 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
 
       const reworkBrief = buildDeveloperBrief({
         repo: repoCfg.repo,
-        issueNumber: ideaRecord.issueNumber,
+        issueNumber: workRef,
         spec,
         worktreePath: wtPath,
         hasAeg,
@@ -1296,17 +1323,17 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
       throw new Error(`安全拦截：严禁直接推送到受保护主线分支 ${branchName}`);
     }
     runCommand('git', ['-C', wtPath, 'add', '-A']);
-    const cleanTitle = String(spec.title || `Issue #${ideaRecord.issueNumber}`).replace(/[\r\n]+/g, ' ').trim();
-    runCommand('git', ['-C', wtPath, 'commit', '-m', `ai(issue-#${ideaRecord.issueNumber}): ${cleanTitle.slice(0, 72)}`]);
+    const cleanTitle = String(spec.title || (ideaRecord.issueNumber ? `Issue #${ideaRecord.issueNumber}` : workRef))
+      .replace(/[\r\n]+/g, ' ')
+      .trim();
+    const commitPrefix = ideaRecord.issueNumber ? `ai(issue-#${ideaRecord.issueNumber})` : `ai(${workRef})`;
+    runCommand('git', ['-C', wtPath, 'commit', '-m', `${commitPrefix}: ${cleanTitle.slice(0, 72)}`]);
     runCommand('git', ['-C', wtPath, 'push', '-u', 'origin', branchName], { timeoutMs: 120000 });
 
     const isDraft = Boolean(verifyRes.aeg?.requireApproval);
     const trace = ideaRecord.modelTrace || {};
     const prBody = [
-      `## 关联 Issue`,
-      ``,
-      `Closes #${ideaRecord.issueNumber}`,
-      ``,
+      ideaRecord.issueNumber ? `## 关联 Issue\n\nCloses #${ideaRecord.issueNumber}\n` : '',
       `## 4-AI 接力摘要`,
       ``,
       ideaRecord.branchDecision?.reason
@@ -1347,7 +1374,7 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
       : [];
 
     fs.mkdirSync(dirs.tmp, { recursive: true });
-    const prBodyFile = path.join(dirs.tmp, `idea-pr-${ideaRecord.issueNumber}-${Date.now()}.md`);
+    const prBodyFile = path.join(dirs.tmp, `idea-pr-${workRef}-${Date.now()}.md`);
     fs.writeFileSync(prBodyFile, prBody, 'utf8');
     try {
       if (Array.isArray(existingOpenPrs) && existingOpenPrs.length > 0) {
@@ -1357,26 +1384,28 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
         prNumber = existingPr.number;
         prNodeId = existingPr.id;
 
-        const closeTag = `Closes #${ideaRecord.issueNumber}`;
-        if (!String(existingPr.body || '').includes(closeTag)) {
-          const editedBodyFile = path.join(dirs.tmp, `idea-pr-edit-${ideaRecord.issueNumber}-${Date.now()}.md`);
-          const nextBody = `${String(existingPr.body || '').trim()}\n\n${closeTag}\n`;
-          fs.writeFileSync(editedBodyFile, nextBody, 'utf8');
-          try {
-            runCommand(
-              'gh',
-              ['pr', 'edit', String(prNumber), '--repo', repoCfg.repo, '--body-file', editedBodyFile],
-              { timeoutMs: 60000 },
-            );
-          } finally {
-            fs.rmSync(editedBodyFile, { force: true });
+        if (ideaRecord.issueNumber) {
+          const closeTag = `Closes #${ideaRecord.issueNumber}`;
+          if (!String(existingPr.body || '').includes(closeTag)) {
+            const editedBodyFile = path.join(dirs.tmp, `idea-pr-edit-${workRef}-${Date.now()}.md`);
+            const nextBody = `${String(existingPr.body || '').trim()}\n\n${closeTag}\n`;
+            fs.writeFileSync(editedBodyFile, nextBody, 'utf8');
+            try {
+              runCommand(
+                'gh',
+                ['pr', 'edit', String(prNumber), '--repo', repoCfg.repo, '--body-file', editedBodyFile],
+                { timeoutMs: 60000 },
+              );
+            } finally {
+              fs.rmSync(editedBodyFile, { force: true });
+            }
           }
         }
 
-        const stackedCommentFile = path.join(dirs.tmp, `idea-pr-comment-${ideaRecord.issueNumber}-${Date.now()}.md`);
+        const stackedCommentFile = path.join(dirs.tmp, `idea-pr-comment-${workRef}-${Date.now()}.md`);
         fs.writeFileSync(
           stackedCommentFile,
-          `### 🌿 同分叉叠加提交：${cleanTitle} (#${ideaRecord.issueNumber})\n\n${prBody}`,
+          `### 🌿 同分叉叠加提交：${cleanTitle}${ideaRecord.issueNumber ? ` (#${ideaRecord.issueNumber})` : ''}\n\n${prBody}`,
           'utf8',
         );
         try {
@@ -1403,7 +1432,7 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
           '--head',
           branchName,
           '--title',
-          `${cleanTitle} (#${ideaRecord.issueNumber})`,
+          ideaRecord.issueNumber ? `${cleanTitle} (#${ideaRecord.issueNumber})` : cleanTitle,
           '--body-file',
           prBodyFile,
         ];
@@ -1423,36 +1452,40 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
       fs.rmSync(prBodyFile, { force: true });
     }
 
-    editIssueLabels(repoCfg.repo, ideaRecord.issueNumber, {
-      remove: ['status:in-progress'],
-      add: ['status:waiting-review'],
-      existingLabels: ['status:in-progress'],
-    });
-    trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'Waiting Review', [issueType, priority]);
+    if (ideaRecord.issueNumber) {
+      editIssueLabels(repoCfg.repo, ideaRecord.issueNumber, {
+        remove: ['status:in-progress'],
+        add: ['status:waiting-review'],
+        existingLabels: ['status:in-progress'],
+      });
+      trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'Waiting Review', [issueType, priority]);
+    }
     if (prNodeId) {
       trySyncProjectStatus(config, repoCfg, prNodeId, 'Waiting Review', [issueType, priority]);
     }
 
     const commentPrefix = isDraft ? formatMentionPrefix(config) : '';
-    postIssueComment(
-      repoCfg.repo,
-      ideaRecord.issueNumber,
-      dirs.tmp,
-      [
-        `${commentPrefix}✅ 4-AI 接力流水线已完成实现、独立审查与质量门禁${stackedOntoExistingPr ? `（已叠加到分叉 PR #${prNumber}，未合入主线）` : isDraft ? '（AEG 要求人工审批，已设为 Draft PR）' : '（独立分叉已就绪，等你审核后合并）'}。`,
-        ``,
-        `- **PR 链接**：${prUrl}`,
-        `- **分支**：\`${branchName}\` → \`${defaultBranch}\``,
-        `- **独立验证**：${verifyRes.summaryText}`,
-        `- **代码审查**：${ideaRecord.codeReviewSummary}`,
-      ].join('\n'),
-    );
+    if (ideaRecord.issueNumber) {
+      postIssueComment(
+        repoCfg.repo,
+        ideaRecord.issueNumber,
+        dirs.tmp,
+        [
+          `${commentPrefix}✅ 4-AI 接力流水线已完成实现、独立审查与质量门禁${stackedOntoExistingPr ? `（已叠加到分叉 PR #${prNumber}，未合入主线）` : isDraft ? '（AEG 要求人工审批，已设为 Draft PR）' : '（独立分叉已就绪，等你审核后合并）'}。`,
+          ``,
+          `- **PR 链接**：${prUrl}`,
+          `- **分支**：\`${branchName}\` → \`${defaultBranch}\``,
+          `- **独立验证**：${verifyRes.summaryText}`,
+          `- **代码审查**：${ideaRecord.codeReviewSummary}`,
+        ].join('\n'),
+      );
+    }
 
     if (isDraft) {
       notifyIfBlocked(config, dirs.state, {
         eventType: 'require_approval',
         repo: repoCfg.repo,
-        issueNumber: ideaRecord.issueNumber,
+        issueNumber: ideaRecord.issueNumber || 0,
         title: cleanTitle,
         reason: 'AEG 判定 require_approval（已建 Draft PR 待人工决策）',
         url: prUrl || ideaRecord.issueUrl,
@@ -1500,24 +1533,44 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
 export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, effort = null }) {
   const ideaStorePath = path.join(dirs.state, 'ideas.json');
   const lockPath = path.join(dirs.state, 'worker.lock');
+  const allowedActor = String(config.allowedActor || '').trim().toLowerCase();
   let repoCfg = (config.repos || []).find((r) => r.repo === ideaRecord.repo);
   if (!repoCfg) {
     const slug = String(ideaRecord.repo || '').trim();
     const owner = slug.split('/')[0] || '';
-    const allowedActor = String(config.allowedActor || '').trim().toLowerCase();
-    if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(slug) || !allowedActor || owner.toLowerCase() !== allowedActor || ideaRecord.repoMeta?.readOnly) {
+    if (
+      !/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(slug) ||
+      ideaRecord.repoMeta?.readOnly ||
+      ideaRecord.repoMeta?.canPush === false
+    ) {
       throw new Error(`Repo not found in config: ${ideaRecord.repo}`);
     }
+    const isCollaborator = Boolean(allowedActor && owner.toLowerCase() !== allowedActor);
     repoCfg = {
       repo: slug,
       localPath: ideaRecord.repoMeta?.localPath || '',
       defaultBranch: ideaRecord.repoMeta?.defaultBranch || 'main',
-      stage: ideaRecord.repoMeta?.stage || 'dev',
+      stage: ideaRecord.repoMeta?.stage || (isCollaborator ? 'collab' : 'dev'),
       modes: ['plan', 'implement'],
       bootstrap: 'none',
       enabled: true,
       readOnly: false,
       dashboardOnly: false,
+      hasIssues: ideaRecord.repoMeta?.hasIssues !== false,
+      canPush: ideaRecord.repoMeta?.canPush !== false,
+      useIsolatedClone: Boolean(
+        ideaRecord.repoMeta?.useIsolatedClone || isCollaborator || slug.split('/').pop().toLowerCase() === 'automation-kit',
+      ),
+    };
+  } else {
+    const owner = String(repoCfg.repo || '').split('/')[0] || '';
+    const isCollaborator = Boolean(allowedActor && owner.toLowerCase() !== allowedActor);
+    repoCfg = {
+      ...repoCfg,
+      hasIssues: ideaRecord.repoMeta?.hasIssues !== undefined ? Boolean(ideaRecord.repoMeta.hasIssues) : repoCfg.hasIssues !== false,
+      useIsolatedClone: Boolean(
+        repoCfg.useIsolatedClone || ideaRecord.repoMeta?.useIsolatedClone || isCollaborator || String(repoCfg.repo).split('/').pop().toLowerCase() === 'automation-kit',
+      ),
     };
   }
 
@@ -1525,15 +1578,22 @@ export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, 
   try {
     upsertIdeaRecord(ideaStorePath, ideaRecord);
 
-    if (!repoCfg.localPath || !fs.existsSync(path.join(repoCfg.localPath, '.git'))) {
-      ideaRecord.activeRole = '首次自动克隆仓库到本地工作区...';
+    const needsManagedClone = Boolean(
+      repoCfg.useIsolatedClone ||
+        !repoCfg.localPath ||
+        !fs.existsSync(path.join(repoCfg.localPath, '.git')),
+    );
+    if (needsManagedClone) {
+      ideaRecord.activeRole = '准备隔离仓库工作区...';
       upsertIdeaRecord(ideaStorePath, ideaRecord);
       try {
         const { managedReposDir } = normalizeAutoDiscoverConfig(config, __dirname);
         const clonedPath = ensureLocalRepoClone(repoCfg, { managedReposDir });
+        if (clonedPath !== repoCfg.localPath) {
+          pushTimeline(ideaStorePath, ideaRecord, '工作区准备', 'done', `已就绪隔离开发克隆 (${clonedPath})`);
+        }
         repoCfg = { ...repoCfg, localPath: clonedPath };
         ideaRecord.repoMeta = { ...(ideaRecord.repoMeta || {}), localPath: clonedPath };
-        pushTimeline(ideaStorePath, ideaRecord, '工作区准备', 'done', `已自动同步仓库到本地隔离区 (${clonedPath})`);
       } catch (cloneErr) {
         blockIdea({
           config,
@@ -1542,7 +1602,7 @@ export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, 
           ideaStorePath,
           ideaRecord,
           role: '工作区准备',
-          reason: `首次克隆仓库失败：${String(cloneErr.message || cloneErr).slice(0, 300)}`,
+          reason: `准备隔离仓库失败：${String(cloneErr.message || cloneErr).slice(0, 300)}`,
         });
         return ideaRecord;
       }
@@ -1566,7 +1626,7 @@ export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, 
     let issueType = ['type:feature', 'type:bug', 'type:chore'].includes(spec?.issueType) ? spec.issueType : 'type:feature';
     let priority = ['priority:p0', 'priority:p1', 'priority:p2'].includes(spec?.priority) ? spec.priority : 'priority:p2';
 
-    if (!spec || !ideaRecord.issueNumber) {
+    if (!spec || (!ideaRecord.issueNumber && !ideaRecord.issuesDisabled)) {
       const specResult = await runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model, effort });
       if (!specResult.ok) {
         appendLog(dirs.logs, {
@@ -1582,12 +1642,14 @@ export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, 
       issueType = specResult.issueType;
       priority = specResult.priority;
     } else {
-      editIssueLabels(repoCfg.repo, ideaRecord.issueNumber, {
-        remove: ['status:blocked', 'status:triage'],
-        add: ['status:in-progress'],
-        existingLabels: ['status:blocked', 'status:triage'],
-      });
-      trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'In Progress', [issueType, priority]);
+      if (ideaRecord.issueNumber) {
+        editIssueLabels(repoCfg.repo, ideaRecord.issueNumber, {
+          remove: ['status:blocked', 'status:triage'],
+          add: ['status:in-progress'],
+          existingLabels: ['status:blocked', 'status:triage'],
+        });
+        trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'In Progress', [issueType, priority]);
+      }
       if (ideaRecord.clarification) {
         ideaRecord.specReviewerNotes = [ideaRecord.specReviewerNotes, `用户补充决策: ${ideaRecord.clarification}`]
           .filter(Boolean)

@@ -79,29 +79,29 @@ export function renderInboxView(container, { data, onSelectRepo, onInspectBranch
   }
   allOpenPrs.sort((a, b) => (Date.parse(b.pr.updatedAt || '') || 0) - (Date.parse(a.pr.updatedAt || '') || 0));
 
-  const topQuickRepos = devRepos.slice(0, 8);
+  const topQuickRepos = devRepos.slice(0, 12);
   let quickPickHtml = topQuickRepos.length
     ? topQuickRepos
         .map((r) => {
           const sName = r.shortName || shortRepoName(r.repo);
           const wsCount = Array.isArray(r.workstreams) ? r.workstreams.length : (r.openPrs || []).length;
-          const locBadge = r.hasLocalClone || r.local?.exists ? '💻 本地' : '☁️ 云端';
+          const collabBadge = r.isCollaborator ? '<span class="pill">协作</span>' : '';
           return `<button class="pick-card" data-go-repo="${esc(r.repo)}">
             <div class="pick-card-title"><span class="${ciDotClass(r.ci)}"></span><span>${esc(sName)}</span></div>
             <div class="pick-card-meta">
-              <span>${locBadge}</span>
               <code>${esc(r.defaultBranch || 'main')}</code>
+              ${collabBadge}
               ${wsCount > 0 ? `<span class="pill fork">${wsCount} 分叉</span>` : ''}
             </div>
           </button>`;
         })
         .join('')
-    : '<div class="empty-pane">暂无已开启自动开发的仓库，可在右上角「设置」中查看仓库配置。</div>';
+    : '<div class="empty-pane">暂无可开发仓库，请点击侧栏「同步」重新拉取。</div>';
 
-  if (devRepos.length > 8) {
+  if (devRepos.length > 12) {
     quickPickHtml += `<button class="pick-card" data-open-cmd="1">
-      <div class="pick-card-title"><span>🔍 查看全部 ${devRepos.length} 个可开发仓库</span></div>
-      <div class="pick-card-meta"><span>按 <kbd>Ctrl K</kbd> 或点此瞬时搜索</span></div>
+      <div class="pick-card-title"><span>🔍 查看全部 ${devRepos.length} 个仓库</span></div>
+      <div class="pick-card-meta"><span>按 <kbd>Ctrl K</kbd> 或点此瞬时搜索切换</span></div>
     </button>`;
   }
 
@@ -199,7 +199,7 @@ export function renderInboxView(container, { data, onSelectRepo, onInspectBranch
       <div class="section-header">
         <div>
           <h2 class="section-title">← 请先点击选择一个仓库，再描述你的想法</h2>
-          <div class="section-sub">已自动同步账号下全部 ${repos.length} 个 GitHub 仓库（其中 ${devRepos.length} 个可直接在独立分叉开发；纯云端仓库会在你首次提交想法时自动克隆）。</div>
+          <div class="section-sub">已自动接入全部 ${repos.length} 个 GitHub 仓库（其中 ${devRepos.length} 个均可直接从独立分叉开发；未审核合并前绝不进入主线）。</div>
         </div>
       </div>
       <div class="pick-grid">${quickPickHtml}</div>

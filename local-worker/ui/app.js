@@ -18,7 +18,7 @@ const state = {
   overview: null,
   selectedRepo: null,
   filterQuery: '',
-  expandedSections: {},
+  repoFilterTab: 'all',
   syncingRepos: false,
   hydratingRepos: new Set(),
   draftByRepo: {},
@@ -285,7 +285,7 @@ function renderSidebarPane() {
     data: state.overview,
     selectedRepo: state.selectedRepo,
     filterQuery: state.filterQuery,
-    expandedSections: state.expandedSections,
+    repoFilterTab: state.repoFilterTab,
     syncing: state.syncingRepos,
     onSelectInbox: () => selectRepo(null),
     onSelectRepo: (r) => selectRepo(r),
@@ -293,8 +293,8 @@ function renderSidebarPane() {
       state.filterQuery = q;
       renderSidebarPane();
     },
-    onToggleSection: (sec) => {
-      state.expandedSections[sec] = !state.expandedSections[sec];
+    onFilterTabChange: (tab) => {
+      state.repoFilterTab = tab || 'all';
       renderSidebarPane();
     },
     onSyncRepos: handleSyncRepos,
@@ -389,11 +389,7 @@ function renderCmdList() {
   for (const r of repos) {
     const sName = r.shortName || shortRepoName(r.repo);
     if (q && !sName.toLowerCase().includes(q)) continue;
-    const tag = canDevelopRepo(r)
-      ? r.hasLocalClone || r.local?.exists
-        ? '可开发 · 💻 本地'
-        : '可开发 · ☁️ 云端'
-      : '只读 / 协作';
+    const tag = canDevelopRepo(r) ? (r.isCollaborator ? '协作 · 隔离分叉' : '可独立分叉开发') : '只读';
     items.push({
       kind: 'repo',
       repo: r.repo,

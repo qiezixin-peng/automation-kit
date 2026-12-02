@@ -776,14 +776,16 @@ export function setupWorktree(repoCfg, worktreesDir, issueNumber, mode, { target
     return { wtPath, branchName: null, defaultBranch, isStacked: false };
   }
 
-  let branchName = `ai/issue-${issueNumber}`;
+  const rawRef = String(issueNumber || 'tmp').trim();
+  const branchPrefix = /^idea-/i.test(rawRef) ? `ai/${rawRef}` : `ai/issue-${rawRef}`;
+  let branchName = branchPrefix;
   const remoteBranchExists = runCommand(
     'git',
     ['-C', repoCfg.localPath, 'ls-remote', '--exit-code', '--heads', 'origin', branchName],
     { allowFailure: true },
   );
   if (remoteBranchExists.ok) {
-    branchName = `ai/issue-${issueNumber}-${stamp}`;
+    branchName = `${branchPrefix}-${stamp}`;
   }
 
   runCommand('git', ['-C', repoCfg.localPath, 'worktree', 'add', '-B', branchName, wtPath, `origin/${defaultBranch}`]);

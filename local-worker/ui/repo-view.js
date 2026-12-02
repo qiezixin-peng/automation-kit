@@ -319,7 +319,6 @@ export function renderRepoView(
         <div class="repo-title-left">
           <h1 id="rvRepoName"></h1>
           <span class="pill" id="rvModePill"></span>
-          <span class="pill" id="rvOriginPill"></span>
           <span class="pill protected">🔒 未审核禁入 main</span>
           <span class="pill" id="rvCiPill"></span>
         </div>
@@ -453,12 +452,11 @@ export function renderRepoView(
 
   // Update header
   container.querySelector('#rvRepoName').textContent = sName;
-  container.querySelector('#rvModePill').textContent = canDev ? '可独立分叉开发' : '只读 / 协作';
-  const originPill = container.querySelector('#rvOriginPill');
-  originPill.textContent =
-    repoObj.local?.exists || repoObj.hasLocalClone
-      ? '💻 本地已关联'
-      : '☁️ 云端接入（提想法时自动克隆）';
+  container.querySelector('#rvModePill').textContent = canDev
+    ? repoObj.isCollaborator
+      ? '协作 · 隔离分叉开发'
+      : '可独立分叉开发'
+    : '已归档 / 只读';
   container.querySelector('#rvGhLink').href = `https://github.com/${repoObj.repo}`;
   const ciPill = container.querySelector('#rvCiPill');
   const ciText =
