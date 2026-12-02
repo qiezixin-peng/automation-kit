@@ -22,6 +22,7 @@ import {
   extractPrSummary,
 } from './branch-intelligence.mjs';
 import { loadIdeasStore, resolveTargetRepo, upsertIdeaRecord } from './idea-pipeline.mjs';
+import { discoverAllRepos } from './repo-discovery.mjs';
 import {
   collectBranchDetail,
   collectRepoSnapshot,
@@ -339,6 +340,7 @@ export function createDashboardServer({
   syncScriptPath = path.join(__dirname, 'project-sync.mjs'),
   ideaPipelineScriptPath = path.join(__dirname, 'idea-pipeline.mjs'),
   decideBranchRouteFn = decideBranchRoute,
+  discoverReposFn = discoverAllRepos,
   ghApiFn = ghApiJsonOrNull,
 } = {}) {
   const stateDir = path.join(path.dirname(workerScriptPath), '.state');
@@ -357,6 +359,19 @@ export function createDashboardServer({
       throw new Error(`Config file not found: ${configPath}`);
     }
     return JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  }
+
+  async function loadEffectiveConfig(forceRefresh = false) {
+    const rawConfig = loadConfig();
+    const discovery = await discoverReposFn(rawConfig, {
+      forceRefresh,
+      baseDir: path.dirname(configPath),
+    });
+    return {
+      rawConfig,
+      config: { ...rawConfig, repos: discovery?.repos || [] },
+      discoveryMeta: discovery?.meta || null,
+    };
   }
 
   async function resolveRepoOpenPrsAndWorkstreams(repoCfg, ideas) {
@@ -405,14 +420,20 @@ export function createDashboardServer({
     }
 
     const loader = (async () => {
-      const config = loadConfig();
+      const { config, discoveryMeta } = await loadEffectiveConfig(forceRefresh);
       const norm = normalizeProvidersConfig(config);
       const flCfg = norm.providers.freellmapi || {};
       const flKey = resolveProviderApiKey(flCfg);
       const ideas = loadIdeasStore(ideasPath);
       const [scheduler, repoResults, freeLlmApiHealth] = await Promise.all([
         queryWindowsScheduledTask(),
-        mapConcurrent(config.repos || [], 5, (repoCfg) => collectRepoSnapshot(repoCfg, ideas)),
+        mapConcurrent(config.repos || [], 10, (repoCfg) =>
+          collectRepoSnapshot(repoCfg, ideas, {
+            lightweight: repoCfg.openIssuesHint === 0,
+            includeExtras: false,
+            ghApiFn,
+          }),
+        ),
         isLoopbackHttpUrl(flCfg.baseUrl || '')
           ? probeOpenAiEndpoint({ baseUrl: flCfg.baseUrl, apiKey: flKey, timeoutMs: 1200 })
           : Promise.resolve({ reachable: false, serverUp: false, authOk: false, modelCount: 0, error: 'Invalid URL' }),
@@ -446,6 +467,7 @@ export function createDashboardServer({
         generatedAt: new Date().toISOString(),
         projectUrl: `https://github.com/users/${projectOwner}/projects/${projectNumber}`,
         notificationPolicy: config.notifications?.policy || 'blocked-only',
+        discoveryMeta,
         scheduler,
         workerLock: readWorkerLockStatus(lockPath),
         recentRuns: parseRecentLogs(logsDir, 30),
@@ -549,15 +571,40 @@ export function createDashboardServer({
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/api/repo-detail') {
+        const repoParam = String(reqUrl.searchParams.get('repo') || '').trim();
+        const { config } = await loadEffectiveConfig(false);
+        const paramLower = repoParam.toLowerCase();
+        const repoCfg =
+          (config.repos || []).find((r) => r.repo.toLowerCase() === paramLower) ||
+          (config.repos || []).find((r) => r.repo.split('/').pop().toLowerCase() === paramLower);
+        if (!repoCfg) {
+          sendJson(res, 404, { error: `未找到仓库配置: ${repoParam}` });
+          return;
+        }
+        const ideas = loadIdeasStore(ideasPath);
+        const fullSnap = await collectRepoSnapshot(repoCfg, ideas, {
+          lightweight: false,
+          includeExtras: true,
+          ghApiFn,
+        });
+        const { raw, ...summaryRepo } = fullSnap;
+        if (overviewCache.data && Array.isArray(overviewCache.data.repos)) {
+          const idx = overviewCache.data.repos.findIndex((r) => r.repo === summaryRepo.repo);
+          if (idx >= 0) overviewCache.data.repos[idx] = summaryRepo;
+        }
+        sendJson(res, 200, { ok: true, repo: summaryRepo });
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/branch-detail') {
         const repoParam = String(reqUrl.searchParams.get('repo') || '').trim();
         const branchParam = String(reqUrl.searchParams.get('branch') || '').trim();
-        const config = loadConfig();
-        const repoCfg = (config.repos || []).find(
-          (r) =>
-            r.repo.toLowerCase() === repoParam.toLowerCase() ||
-            r.repo.split('/').pop().toLowerCase() === repoParam.toLowerCase(),
-        );
+        const { config } = await loadEffectiveConfig(false);
+        const paramLower = repoParam.toLowerCase();
+        const repoCfg =
+          (config.repos || []).find((r) => r.repo.toLowerCase() === paramLower) ||
+          (config.repos || []).find((r) => r.repo.split('/').pop().toLowerCase() === paramLower);
         if (!repoCfg) {
           sendJson(res, 404, { error: `未找到仓库配置: ${repoParam}` });
           return;
@@ -595,6 +642,7 @@ export function createDashboardServer({
         req.method === 'POST' &&
         (pathname.startsWith('/api/actions/') ||
           pathname.startsWith('/api/ideas') ||
+          pathname.startsWith('/api/repos/') ||
           pathname.startsWith('/api/settings/'))
       ) {
         if (!isLoopbackHost(req.headers.host) || !isLoopbackOrigin(req.headers.origin)) {
@@ -604,6 +652,16 @@ export function createDashboardServer({
         const providedToken = String(req.headers['x-dashboard-token'] || '');
         if (!providedToken || providedToken !== csrfToken) {
           sendJson(res, 403, { error: 'Missing or invalid X-Dashboard-Token' });
+          return;
+        }
+
+        if (pathname === '/api/repos/sync') {
+          const data = await buildOverview(true);
+          sendJson(res, 200, {
+            ok: true,
+            discoveryMeta: data.discoveryMeta || null,
+            totalRepos: (data.repos || []).length,
+          });
           return;
         }
 
@@ -685,7 +743,7 @@ export function createDashboardServer({
 
         if (pathname === '/api/ideas/route-preview') {
           const body = await readJsonBody(req);
-          const config = loadConfig();
+          const { config } = await loadEffectiveConfig(false);
           const check = validateIdeaSubmission(
             { ...(body && typeof body === 'object' ? body : {}), requireExplicitRepo: true, branchMode: 'auto' },
             config,
@@ -719,7 +777,7 @@ export function createDashboardServer({
             return;
           }
           const body = await readJsonBody(req);
-          const config = loadConfig();
+          const { config } = await loadEffectiveConfig(false);
           const check = validateIdeaSubmission(body, config);
           if (!check.ok) {
             sendJson(res, 400, { error: check.error, candidates: check.candidates || [] });
@@ -730,6 +788,12 @@ export function createDashboardServer({
           const ideaRecord = {
             id: crypto.randomUUID(),
             repo: check.value.repoCfg.repo,
+            repoMeta: {
+              defaultBranch: check.value.repoCfg.defaultBranch || 'main',
+              localPath: check.value.repoCfg.localPath || '',
+              stage: check.value.repoCfg.stage || 'dev',
+              readOnly: Boolean(check.value.repoCfg.readOnly),
+            },
             rawIdea: check.value.idea,
             clarification: '',
             branchMode: check.value.branchMode,
@@ -781,7 +845,7 @@ export function createDashboardServer({
             sendJson(res, 404, { error: `未找到想法记录: ${ideaId}` });
             return;
           }
-          const config = loadConfig();
+          const { config } = await loadEffectiveConfig(false);
           const repoCfg = (config.repos || []).find((r) => r.repo === existing.repo);
           const body = await readJsonBody(req);
           const check = validateIdeaReply(body, repoCfg?.defaultBranch || 'main');
@@ -828,7 +892,7 @@ export function createDashboardServer({
 
         if (pathname === '/api/actions/run-worker') {
           const body = await readJsonBody(req);
-          const config = loadConfig();
+          const { config } = await loadEffectiveConfig(false);
           const check = validateActionRequest(body, config);
           if (!check.ok) {
             sendJson(res, 400, { error: check.error });

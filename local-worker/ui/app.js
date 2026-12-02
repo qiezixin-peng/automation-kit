@@ -1,9 +1,11 @@
 import {
   fetchActionsStatus,
   fetchOverview,
+  fetchRepoDetail,
   previewIdeaRoute,
   replyToIdea,
   submitIdeaRequest,
+  syncGitHubRepos,
 } from './api.js';
 import { createDetailDrawer } from './detail-drawer.js';
 import { renderInboxView } from './inbox-view.js';
@@ -16,6 +18,9 @@ const state = {
   overview: null,
   selectedRepo: null,
   filterQuery: '',
+  expandedSections: {},
+  syncingRepos: false,
+  hydratingRepos: new Set(),
   draftByRepo: {},
   modeByRepo: {},
   targetBranchByRepo: {},
@@ -37,7 +42,16 @@ let detailDrawer = null;
 let settingsDrawer = null;
 
 function updateUrlHash(repo) {
-  const targetHash = repo ? `#repo/${encodeURIComponent(shortRepoName(repo))}` : '#inbox';
+  if (!repo) {
+    if (window.location.hash !== '#inbox') history.replaceState(null, '', '#inbox');
+    return;
+  }
+  const sName = shortRepoName(repo);
+  const repos = state.overview?.repos || [];
+  const collision = repos.filter((r) => shortRepoName(r.repo).toLowerCase() === sName.toLowerCase()).length > 1;
+  const targetHash = collision
+    ? `#repo/${encodeURIComponent(repo.split('/')[0])}/${encodeURIComponent(sName)}`
+    : `#repo/${encodeURIComponent(sName)}`;
   if (window.location.hash !== targetHash) {
     history.replaceState(null, '', targetHash);
   }
@@ -137,6 +151,39 @@ async function pollJobStatus() {
   }
 }
 
+async function hydrateRepoIfNeeded(repoObj) {
+  if (!repoObj || repoObj.detailLoaded !== false || state.hydratingRepos.has(repoObj.repo)) return;
+  state.hydratingRepos.add(repoObj.repo);
+  try {
+    const res = await fetchRepoDetail(repoObj.repo);
+    if (res?.repo && state.overview?.repos) {
+      const idx = state.overview.repos.findIndex((r) => r.repo === res.repo.repo);
+      if (idx >= 0) state.overview.repos[idx] = res.repo;
+      renderAll();
+    }
+  } catch {
+    // Non-fatal fallback; keep existing card visible.
+  } finally {
+    state.hydratingRepos.delete(repoObj.repo);
+  }
+}
+
+async function handleSyncRepos() {
+  if (state.syncingRepos) return;
+  state.syncingRepos = true;
+  renderSidebarPane();
+  try {
+    const res = await syncGitHubRepos();
+    await refreshOverview(true);
+    showToast(`已从 GitHub 自动同步 ${res.totalRepos ?? state.overview?.repos?.length ?? 0} 个仓库`);
+  } catch (err) {
+    showToast(`同步失败: ${err.message}`);
+  } finally {
+    state.syncingRepos = false;
+    renderSidebarPane();
+  }
+}
+
 function selectRepo(fullRepo, stackBranch = null) {
   state.selectedRepo = fullRepo || null;
   if (fullRepo && stackBranch) {
@@ -146,8 +193,10 @@ function selectRepo(fullRepo, stackBranch = null) {
   }
   updateUrlHash(state.selectedRepo);
   renderAll();
-  if (fullRepo && stackBranch) {
-    document.getElementById('ideaInput')?.focus();
+  if (fullRepo) {
+    const obj = (state.overview?.repos || []).find((r) => r.repo === fullRepo);
+    if (obj && obj.detailLoaded === false) hydrateRepoIfNeeded(obj);
+    if (stackBranch) document.getElementById('ideaInput')?.focus();
   }
 }
 
@@ -236,12 +285,19 @@ function renderSidebarPane() {
     data: state.overview,
     selectedRepo: state.selectedRepo,
     filterQuery: state.filterQuery,
+    expandedSections: state.expandedSections,
+    syncing: state.syncingRepos,
     onSelectInbox: () => selectRepo(null),
     onSelectRepo: (r) => selectRepo(r),
     onFilterChange: (q) => {
       state.filterQuery = q;
       renderSidebarPane();
     },
+    onToggleSection: (sec) => {
+      state.expandedSections[sec] = !state.expandedSections[sec];
+      renderSidebarPane();
+    },
+    onSyncRepos: handleSyncRepos,
   });
 }
 
@@ -263,6 +319,7 @@ function renderAll() {
       onSelectRepo: selectRepo,
       onInspectBranch: (repo, branch) => detailDrawer.open(repo, branch),
       onReplyIdea: handleReplyIdea,
+      onOpenCmd: openCmdPalette,
     });
   } else {
     inboxViewEl.style.display = 'none';
@@ -332,11 +389,16 @@ function renderCmdList() {
   for (const r of repos) {
     const sName = r.shortName || shortRepoName(r.repo);
     if (q && !sName.toLowerCase().includes(q)) continue;
+    const tag = canDevelopRepo(r)
+      ? r.hasLocalClone || r.local?.exists
+        ? '可开发 · 💻 本地'
+        : '可开发 · ☁️ 云端'
+      : '只读 / 协作';
     items.push({
       kind: 'repo',
       repo: r.repo,
       label: sName,
-      hint: canDevelopRepo(r) ? '可开发' : '只读 / 协作',
+      hint: tag,
     });
   }
   cmdList.innerHTML = items.length

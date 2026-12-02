@@ -43,9 +43,10 @@ function renderBlockedIdeaCard(item) {
 
 /**
  * Render the Linear-inspired default Inbox landing view (`#inbox`):
- * enforces choosing a repository before writing an idea, and aggregates attention items & open PRs.
+ * enforces choosing a repository before writing an idea, displays top quick-pick repos cleanly,
+ * and aggregates attention items & open PRs across all auto-discovered repositories.
  */
-export function renderInboxView(container, { data, onSelectRepo, onInspectBranch, onReplyIdea }) {
+export function renderInboxView(container, { data, onSelectRepo, onInspectBranch, onReplyIdea, onOpenCmd }) {
   if (!container || !data) return;
 
   const repos = data.repos || [];
@@ -62,7 +63,6 @@ export function renderInboxView(container, { data, onSelectRepo, onInspectBranch
     ['queued', 'routing', 'refining', 'spec_review', 'developing', 'code_review'].includes(i.stage),
   );
 
-  // Aggregate open fork PRs across all repositories (sorted newest-first)
   const allOpenPrs = [];
   for (const r of repos) {
     const wsMap = new Map((r.workstreams || []).map((w) => [w.branch, w]));
@@ -79,21 +79,31 @@ export function renderInboxView(container, { data, onSelectRepo, onInspectBranch
   }
   allOpenPrs.sort((a, b) => (Date.parse(b.pr.updatedAt || '') || 0) - (Date.parse(a.pr.updatedAt || '') || 0));
 
-  const quickPickHtml = devRepos.length
-    ? devRepos
+  const topQuickRepos = devRepos.slice(0, 8);
+  let quickPickHtml = topQuickRepos.length
+    ? topQuickRepos
         .map((r) => {
           const sName = r.shortName || shortRepoName(r.repo);
           const wsCount = Array.isArray(r.workstreams) ? r.workstreams.length : (r.openPrs || []).length;
+          const locBadge = r.hasLocalClone || r.local?.exists ? '💻 本地' : '☁️ 云端';
           return `<button class="pick-card" data-go-repo="${esc(r.repo)}">
             <div class="pick-card-title"><span class="${ciDotClass(r.ci)}"></span><span>${esc(sName)}</span></div>
             <div class="pick-card-meta">
+              <span>${locBadge}</span>
               <code>${esc(r.defaultBranch || 'main')}</code>
-              ${wsCount > 0 ? `<span class="pill fork">${wsCount} 条未合并分叉</span>` : '<span>主线干净</span>'}
+              ${wsCount > 0 ? `<span class="pill fork">${wsCount} 分叉</span>` : ''}
             </div>
           </button>`;
         })
         .join('')
     : '<div class="empty-pane">暂无已开启自动开发的仓库，可在右上角「设置」中查看仓库配置。</div>';
+
+  if (devRepos.length > 8) {
+    quickPickHtml += `<button class="pick-card" data-open-cmd="1">
+      <div class="pick-card-title"><span>🔍 查看全部 ${devRepos.length} 个可开发仓库</span></div>
+      <div class="pick-card-meta"><span>按 <kbd>Ctrl K</kbd> 或点此瞬时搜索</span></div>
+    </button>`;
+  }
 
   const blockedSection =
     blockedIdeas.length > 0 || blockedGithubIssues.length > 0
@@ -189,7 +199,7 @@ export function renderInboxView(container, { data, onSelectRepo, onInspectBranch
       <div class="section-header">
         <div>
           <h2 class="section-title">← 请先点击选择一个仓库，再描述你的想法</h2>
-          <div class="section-sub">选中仓库后，AI 会先帮你盘清各分叉在改什么，并自动决定该“叠加到现有分叉”还是“从 main 新开分叉”。</div>
+          <div class="section-sub">已自动同步账号下全部 ${repos.length} 个 GitHub 仓库（其中 ${devRepos.length} 个可直接在独立分叉开发；纯云端仓库会在你首次提交想法时自动克隆）。</div>
         </div>
       </div>
       <div class="pick-grid">${quickPickHtml}</div>
@@ -202,6 +212,10 @@ export function renderInboxView(container, { data, onSelectRepo, onInspectBranch
   if (!container.dataset.wired) {
     container.dataset.wired = '1';
     container.addEventListener('click', (e) => {
+      if (e.target.closest('[data-open-cmd]')) {
+        onOpenCmd?.();
+        return;
+      }
       const goBtn = e.target.closest('[data-go-repo]');
       if (goBtn) {
         onSelectRepo(goBtn.dataset.goRepo);

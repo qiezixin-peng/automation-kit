@@ -1,3 +1,4 @@
 local-worker/repos.local.json
 local-worker/.state/
 local-worker/.worktrees/
+local-worker/.repos/

@@ -30,6 +30,7 @@ import {
 import { notifyIfBlocked } from './notifier.mjs';
 import { invokeAgent, invokeAgentJsonVerdict, selectCodeReviewRole } from './agent-runner.mjs';
 import { buildWorkstreamsForRepo, decideBranchRoute } from './branch-intelligence.mjs';
+import { discoverAllRepos, ensureLocalRepoClone, normalizeAutoDiscoverConfig } from './repo-discovery.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1499,14 +1500,53 @@ async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, 
 export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, effort = null }) {
   const ideaStorePath = path.join(dirs.state, 'ideas.json');
   const lockPath = path.join(dirs.state, 'worker.lock');
-  const repoCfg = (config.repos || []).find((r) => r.repo === ideaRecord.repo);
+  let repoCfg = (config.repos || []).find((r) => r.repo === ideaRecord.repo);
   if (!repoCfg) {
-    throw new Error(`Repo not found in config: ${ideaRecord.repo}`);
+    const slug = String(ideaRecord.repo || '').trim();
+    const owner = slug.split('/')[0] || '';
+    const allowedActor = String(config.allowedActor || '').trim().toLowerCase();
+    if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(slug) || !allowedActor || owner.toLowerCase() !== allowedActor || ideaRecord.repoMeta?.readOnly) {
+      throw new Error(`Repo not found in config: ${ideaRecord.repo}`);
+    }
+    repoCfg = {
+      repo: slug,
+      localPath: ideaRecord.repoMeta?.localPath || '',
+      defaultBranch: ideaRecord.repoMeta?.defaultBranch || 'main',
+      stage: ideaRecord.repoMeta?.stage || 'dev',
+      modes: ['plan', 'implement'],
+      bootstrap: 'none',
+      enabled: true,
+      readOnly: false,
+      dashboardOnly: false,
+    };
   }
 
   acquireLock(lockPath);
   try {
     upsertIdeaRecord(ideaStorePath, ideaRecord);
+
+    if (!repoCfg.localPath || !fs.existsSync(path.join(repoCfg.localPath, '.git'))) {
+      ideaRecord.activeRole = '首次自动克隆仓库到本地工作区...';
+      upsertIdeaRecord(ideaStorePath, ideaRecord);
+      try {
+        const { managedReposDir } = normalizeAutoDiscoverConfig(config, __dirname);
+        const clonedPath = ensureLocalRepoClone(repoCfg, { managedReposDir });
+        repoCfg = { ...repoCfg, localPath: clonedPath };
+        ideaRecord.repoMeta = { ...(ideaRecord.repoMeta || {}), localPath: clonedPath };
+        pushTimeline(ideaStorePath, ideaRecord, '工作区准备', 'done', `已自动同步仓库到本地隔离区 (${clonedPath})`);
+      } catch (cloneErr) {
+        blockIdea({
+          config,
+          repoCfg,
+          dirs,
+          ideaStorePath,
+          ideaRecord,
+          role: '工作区准备',
+          reason: `首次克隆仓库失败：${String(cloneErr.message || cloneErr).slice(0, 300)}`,
+        });
+        return ideaRecord;
+      }
+    }
 
     if (ideaRecord.branchMode === 'auto' && !ideaRecord.branchDecisionResolved) {
       const routeResult = await runBranchRouteRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord });
@@ -1641,7 +1681,9 @@ const isEntryPoint = (() => {
 if (isEntryPoint) {
   (async () => {
     const opts = parsePipelineArgs(process.argv.slice(2));
-    const config = JSON.parse(fs.readFileSync(opts.configPath, 'utf8'));
+    const rawConfig = JSON.parse(fs.readFileSync(opts.configPath, 'utf8'));
+    const discovery = await discoverAllRepos(rawConfig, { baseDir: __dirname });
+    const config = { ...rawConfig, repos: discovery.repos };
     const stateDir = path.join(__dirname, '.state');
     const dirs = {
       state: stateDir,

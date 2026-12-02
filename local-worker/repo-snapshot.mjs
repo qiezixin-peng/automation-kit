@@ -213,10 +213,16 @@ export function normalizeKanbanCard(repoSnap, obj, kind) {
 /**
  * Collect repository CI/Issue/PR status and enrich open fork workstreams from local git diffs.
  */
-export async function collectRepoSnapshot(repoCfg, ideas = []) {
+export async function collectRepoSnapshot(
+  repoCfg,
+  ideas = [],
+  { lightweight = false, includeExtras = true, ghApiFn = ghApiJsonOrNull } = {},
+) {
   const repo = repoCfg.repo;
   const branch = repoCfg.defaultBranch || 'main';
   const localExists = Boolean(repoCfg.localPath && fs.existsSync(repoCfg.localPath));
+  const fetchCi = !lightweight && (includeExtras || !repoCfg.readOnly);
+  const fetchExtras = !lightweight && includeExtras;
 
   const [gitBranchRes, gitStatusRes, ciData, healthData, openIssuesData, closedIssuesData, openPrsData] =
     await Promise.all([
@@ -226,11 +232,15 @@ export async function collectRepoSnapshot(repoCfg, ideas = []) {
       localExists
         ? execAsync('git', ['-C', repoCfg.localPath, 'status', '--short'], { timeoutMs: 8000 })
         : Promise.resolve({ ok: false, stdout: '' }),
-      ghApiJsonOrNull(`repos/${repo}/actions/workflows/ci.yml/runs?branch=${encodeURIComponent(branch)}&per_page=1`),
-      ghApiJsonOrNull(`repos/${repo}/actions/workflows/scheduled-health.yml/runs?per_page=1`),
-      ghApiJsonOrNull(`repos/${repo}/issues?state=open&per_page=50`),
-      ghApiJsonOrNull(`repos/${repo}/issues?state=closed&per_page=5`),
-      ghApiJsonOrNull(`repos/${repo}/pulls?state=open&per_page=50`),
+      fetchCi
+        ? ghApiFn(`repos/${repo}/actions/workflows/ci.yml/runs?branch=${encodeURIComponent(branch)}&per_page=1`)
+        : Promise.resolve(null),
+      fetchExtras
+        ? ghApiFn(`repos/${repo}/actions/workflows/scheduled-health.yml/runs?per_page=1`)
+        : Promise.resolve(null),
+      lightweight ? Promise.resolve(null) : ghApiFn(`repos/${repo}/issues?state=open&per_page=50`),
+      fetchExtras ? ghApiFn(`repos/${repo}/issues?state=closed&per_page=5`) : Promise.resolve(null),
+      lightweight ? Promise.resolve(null) : ghApiFn(`repos/${repo}/pulls?state=open&per_page=50`),
     ]);
 
   const ciRun = ciData?.workflow_runs?.[0] || null;
@@ -271,11 +281,20 @@ export async function collectRepoSnapshot(repoCfg, ideas = []) {
 
   return {
     repo,
-    shortName: repo.split('/').pop(),
+    shortName: repoCfg.shortName || repo.split('/').pop(),
+    owner: repoCfg.owner || repo.split('/')[0],
     stage: repoCfg.stage || 'maintenance',
     enabled: repoCfg.enabled !== false,
     readOnly: Boolean(repoCfg.readOnly),
     dashboardOnly: Boolean(repoCfg.dashboardOnly),
+    autoDiscovered: Boolean(repoCfg.autoDiscovered),
+    hasLocalClone: localExists,
+    isPrivate: Boolean(repoCfg.isPrivate),
+    isFork: Boolean(repoCfg.isFork),
+    isArchived: Boolean(repoCfg.isArchived),
+    updatedAt: repoCfg.updatedAt || '',
+    openIssuesHint: repoCfg.openIssuesHint ?? openIssues.length + allOpenPrs.length,
+    detailLoaded: !lightweight && (includeExtras || !repoCfg.readOnly),
     canDevelop: Boolean(
       repoCfg.enabled !== false &&
         !repoCfg.dashboardOnly &&

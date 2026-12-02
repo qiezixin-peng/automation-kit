@@ -44,6 +44,15 @@ export function fetchBranchDetail(repo, branch) {
   return requestJson(`/api/branch-detail?${q}`);
 }
 
+export function fetchRepoDetail(repo) {
+  const q = new URLSearchParams({ repo }).toString();
+  return requestJson(`/api/repo-detail?${q}`);
+}
+
+export function syncGitHubRepos() {
+  return postJson('/api/repos/sync', {});
+}
+
 export function previewIdeaRoute({ repo, idea }) {
   return postJson('/api/ideas/route-preview', { repo, idea });
 }

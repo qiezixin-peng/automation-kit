@@ -319,6 +319,7 @@ export function renderRepoView(
         <div class="repo-title-left">
           <h1 id="rvRepoName"></h1>
           <span class="pill" id="rvModePill"></span>
+          <span class="pill" id="rvOriginPill"></span>
           <span class="pill protected">🔒 未审核禁入 main</span>
           <span class="pill" id="rvCiPill"></span>
         </div>
@@ -453,15 +454,23 @@ export function renderRepoView(
   // Update header
   container.querySelector('#rvRepoName').textContent = sName;
   container.querySelector('#rvModePill').textContent = canDev ? '可独立分叉开发' : '只读 / 协作';
+  const originPill = container.querySelector('#rvOriginPill');
+  originPill.textContent =
+    repoObj.local?.exists || repoObj.hasLocalClone
+      ? '💻 本地已关联'
+      : '☁️ 云端接入（提想法时自动克隆）';
   container.querySelector('#rvGhLink').href = `https://github.com/${repoObj.repo}`;
   const ciPill = container.querySelector('#rvCiPill');
-  const ciText = !repoObj.ci
-    ? '未配置 CI'
-    : repoObj.ci.status !== 'completed'
-      ? 'CI 运行中'
-      : repoObj.ci.conclusion === 'success'
-        ? `${repoObj.defaultBranch || 'main'} CI 通过`
-        : `CI ${repoObj.ci.conclusion || '失败'}`;
+  const ciText =
+    repoObj.detailLoaded === false
+      ? '正在同步最新 CI…'
+      : !repoObj.ci
+        ? '未配置 CI'
+        : repoObj.ci.status !== 'completed'
+          ? 'CI 运行中'
+          : repoObj.ci.conclusion === 'success'
+            ? `${repoObj.defaultBranch || 'main'} CI 通过`
+            : `CI ${repoObj.ci.conclusion || '失败'}`;
   ciPill.innerHTML = `<span class="${ciDotClass(repoObj.ci)}"></span> ${esc(ciText)}`;
 
   // Composer vs Read-Only banner

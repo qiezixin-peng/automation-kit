@@ -87,6 +87,7 @@ test('createDashboardServer serves HTML, health, and enforces CSRF token on POST
     cfgPath,
     JSON.stringify({
       allowedActor: 'qiezixin-peng',
+      autoDiscover: { enabled: false },
       project: { enabled: true, owner: 'qiezixin-peng', number: 1 },
       repos: [],
     }),
@@ -198,6 +199,7 @@ test('validateIdeaSubmission and validateIdeaReply sanitize inputs against confi
 test('validateModelSettingsUpdate and /api/settings/* enforce CSRF, SSRF protection, masked secrets, and live probe', async () => {
   const baseCfg = {
     allowedActor: 'qiezixin-peng',
+    autoDiscover: { enabled: false },
     project: { enabled: true, owner: 'qiezixin-peng', number: 1 },
     repos: [],
   };
@@ -385,6 +387,7 @@ test('/api/branch-detail and /api/ideas/route-preview enforce validation, CSRF, 
       cfgPath,
       JSON.stringify({
         allowedActor: 'qiezixin-peng',
+        autoDiscover: { enabled: false },
         repos: [
           {
             repo: 'qiezixin-peng/demo-app',
@@ -475,6 +478,87 @@ test('/api/branch-detail and /api/ideas/route-preview enforce validation, CSRF, 
       await new Promise((resolve) => server.close(resolve));
     }
   } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('/api/overview discovery, GET /api/repo-detail hydration, and POST /api/repos/sync work seamlessly', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dash-discover-'));
+  const cfgPath = path.join(tmpRoot, 'repos.json');
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({ allowedActor: 'qiezixin-peng', repos: [] }),
+    'utf8',
+  );
+
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const { server, csrfToken, buildOverview } = createDashboardServer({
+    configPath: cfgPath,
+    uiHtmlPath: path.join(testDir, '..', 'ui', 'index.html'),
+    uiAssetsDir: path.join(testDir, '..', 'ui'),
+    discoverReposFn: async () => ({
+      repos: [
+        {
+          repo: 'qiezixin-peng/cloud-only-tool',
+          shortName: 'cloud-only-tool',
+          owner: 'qiezixin-peng',
+          defaultBranch: 'main',
+          localPath: '',
+          hasLocalClone: false,
+          autoDiscovered: true,
+          canDevelop: true,
+          enabled: true,
+          modes: ['plan', 'implement'],
+          openIssuesHint: 0,
+        },
+      ],
+      meta: {
+        enabled: true,
+        githubSynced: true,
+        totalCount: 1,
+        ownedDevCount: 1,
+        localCloneCount: 0,
+        cloudOnlyCount: 1,
+        collabCount: 0,
+      },
+    }),
+    ghApiFn: async (endpoint) => {
+      if (endpoint.includes('/actions/workflows/ci.yml/runs')) {
+        return { workflow_runs: [{ status: 'completed', conclusion: 'success', html_url: 'https://gh/ci/1', updated_at: '2026-12-02T01:00:00Z' }] };
+      }
+      return [];
+    },
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const ov = await buildOverview(true);
+    assert.equal(ov.discoveryMeta.totalCount, 1);
+    assert.equal(ov.repos[0].repo, 'qiezixin-peng/cloud-only-tool');
+    assert.equal(ov.repos[0].detailLoaded, false);
+    assert.equal(ov.repos[0].ci, null);
+
+    const detailRes = await fetch(`${baseUrl}/api/repo-detail?repo=qiezixin-peng/cloud-only-tool`);
+    assert.equal(detailRes.status, 200);
+    const detailBody = await detailRes.json();
+    assert.equal(detailBody.ok, true);
+    assert.equal(detailBody.repo.detailLoaded, true);
+    assert.equal(detailBody.repo.ci?.conclusion, 'success');
+
+    const badSync = await fetch(`${baseUrl}/api/repos/sync`, { method: 'POST' });
+    assert.equal(badSync.status, 403);
+
+    const syncRes = await fetch(`${baseUrl}/api/repos/sync`, {
+      method: 'POST',
+      headers: { 'X-Dashboard-Token': csrfToken },
+    });
+    assert.equal(syncRes.status, 200);
+    const syncBody = await syncRes.json();
+    assert.equal(syncBody.ok, true);
+    assert.equal(syncBody.totalRepos, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

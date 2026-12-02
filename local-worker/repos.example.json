@@ -46,6 +46,7 @@
     }
   },
   "roleRouting": {
+    "branch_router": "freellmapi",
     "idea_refiner": "freellmapi",
     "spec_reviewer": "subscription",
     "developer": "subscription",
@@ -54,6 +55,15 @@
     "issue_plan_p2": "freellmapi",
     "issue_plan_critical": "subscription",
     "ops_triage": "freellmapi"
+  },
+  "autoDiscover": {
+    "enabled": true,
+    "includeCollaborator": true,
+    "includeForks": true,
+    "includeArchived": false,
+    "scanRoots": [],
+    "managedReposDir": ".repos",
+    "ttlMs": 300000
   },
   "planTimeoutSeconds": 600,
   "implementTimeoutSeconds": 1800,

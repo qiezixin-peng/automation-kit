@@ -224,6 +224,24 @@ kbd {
 }
 .side-section { display: flex; flex-direction: column; gap: 6px; }
 .side-section.bordered { border-top: 1px solid var(--border-subtle); padding-top: 12px; }
+.side-sync-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px;
+}
+.side-more-btn {
+  width: 100%;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px dashed var(--border-subtle);
+  padding: 4px 8px;
+  margin-top: 2px;
+}
+.side-more-btn:hover { color: var(--text); border-color: var(--border); }
 .side-title {
   font-size: 11px;
   font-weight: 600;
