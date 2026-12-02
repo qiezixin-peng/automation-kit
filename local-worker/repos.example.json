@@ -4,6 +4,57 @@
   "aegBin": "PATH/TO/ai-engineering-guard/bin/aeg.js",
   "defaultModel": null,
   "defaultEffort": "high",
+  "activeSubscription": "antigravity",
+  "providers": {
+    "antigravity": {
+      "driver": "agy",
+      "label": "Antigravity",
+      "bin": "agy",
+      "model": null,
+      "effort": "high",
+      "enabled": true
+    },
+    "codex": {
+      "driver": "codex",
+      "label": "Codex CLI",
+      "bin": "codex",
+      "model": null,
+      "enabled": true
+    },
+    "grok": {
+      "driver": "opencode",
+      "label": "Grok (via OpenCode)",
+      "bin": "opencode",
+      "model": "xai/grok-code-fast-1",
+      "enabled": true
+    },
+    "claude": {
+      "driver": "claude",
+      "label": "Claude Code",
+      "bin": "claude",
+      "model": null,
+      "enabled": true
+    },
+    "freellmapi": {
+      "driver": "openai-http",
+      "label": "FreeLLMAPI 免费池",
+      "baseUrl": "http://127.0.0.1:31415/v1",
+      "apiKeyEnv": "FREELLMAPI_KEY",
+      "model": "auto:smart",
+      "enabled": false,
+      "isFreePool": true
+    }
+  },
+  "roleRouting": {
+    "idea_refiner": "freellmapi",
+    "spec_reviewer": "subscription",
+    "developer": "subscription",
+    "code_review_low": "freellmapi",
+    "code_review_high": "subscription",
+    "issue_plan_p2": "freellmapi",
+    "issue_plan_critical": "subscription",
+    "ops_triage": "freellmapi"
+  },
   "planTimeoutSeconds": 600,
   "implementTimeoutSeconds": 1800,
   "fixTimeoutSeconds": 900,
@@ -55,6 +106,7 @@
       "stage": "maintenance",
       "modes": ["plan"],
       "bootstrap": "none",
+      "allowFreePool": false,
       "enabled": true
     },
     {

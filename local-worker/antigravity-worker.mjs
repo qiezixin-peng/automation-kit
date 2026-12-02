@@ -11,6 +11,7 @@ import {
   syncItemToProject,
 } from './project-sync.mjs';
 import { notifyIfBlocked } from './notifier.mjs';
+import { invokeAgent, selectIssuePlanRole } from './agent-runner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -923,10 +924,11 @@ function handleBlockedTransition({ config, repoCfg, dirs, issue, existingLabels,
   });
 }
 
-function handlePlanIssue(config, opts, item, dirs) {
+async function handlePlanIssue(config, opts, item, dirs) {
   const { repoCfg, issue } = item;
   const repo = repoCfg.repo;
   const existingLabels = (issue.labels || []).map((l) => l.name);
+  const planRole = selectIssuePlanRole(issue);
 
   editIssueLabels(repo, issue.number, {
     remove: ['ai:plan', 'status:triage', 'status:blocked'],
@@ -957,16 +959,22 @@ function handlePlanIssue(config, opts, item, dirs) {
     const briefFile = path.join(dirs.briefs, `${buildWorktreeSlug(repo, issue.number)}-plan-${Date.now()}.md`);
     fs.writeFileSync(briefFile, brief, 'utf8');
 
-    const agyRes = invokeAgy({
-      agyBin: config.agyBin,
+    const agyRes = await invokeAgent({
+      config,
+      role: planRole,
+      repoCfg,
       wtPath,
       briefDir: dirs.briefs,
       briefFile,
       mode: 'plan',
-      model: opts.model || config.defaultModel || null,
-      effort: opts.effort || config.defaultEffort || null,
+      model: opts.model || null,
+      effort: opts.effort || null,
       timeoutSeconds: config.planTimeoutSeconds || 600,
+      includeRepoContext: true,
+      invokeAgyFn: invokeAgy,
+      runCommandFn: runCommand,
     });
+    const engineLabel = agyRes.providerLabel || 'Antigravity';
 
     if (!agyRes.ok || !agyRes.response.trim()) {
       const errDetail = agyRes.error || agyRes.stderr;
@@ -978,24 +986,25 @@ function handlePlanIssue(config, opts, item, dirs) {
         existingLabels,
         reason: errDetail || `ai:plan 状态异常 (${agyRes.status})`,
         bodyText: [
-          `⚠️ 本机 Antigravity (` + '`ai:plan`' + `) 分析未成功完成，已标记 \`status:blocked\`。`,
+          `⚠️ 本机 ${engineLabel} (` + '`ai:plan`' + `) 分析未成功完成，已标记 \`status:blocked\`。`,
           ``,
-          `- 状态：\`${agyRes.status}\` (exit=${agyRes.rawExitCode})`,
+          `- 路由环节：\`${planRole}\` -> \`${engineLabel}\``,
+          `- 状态：\`${agyRes.status}\` (exit=${agyRes.rawExitCode ?? 'N/A'})`,
           errDetail ? `- 错误信息：\`${errDetail.slice(0, 400)}\`` : '',
         ].filter(Boolean).join('\n'),
       });
-      return { repo, issue: issue.number, action: 'plan', status: 'failed', agyStatus: agyRes.status };
+      return { repo, issue: issue.number, action: 'plan', status: 'failed', provider: agyRes.providerId, agyStatus: agyRes.status };
     }
 
     const durationNote = agyRes.durationSeconds ? `${Number(agyRes.durationSeconds).toFixed(1)}s` : 'N/A';
     const commentBody = [
-      `## 🤖 本机 Antigravity 方案分析`,
+      `## 🤖 本机 ${engineLabel} 方案分析`,
       ``,
       agyRes.response.trim(),
       ``,
       `---`,
-      `- 会话耗时：\`${durationNote}\` | Conversation: \`${agyRes.conversationId || 'unknown'}\``,
-      `> 若认可本方案，请给本 Issue 贴上 \`ai:implement\` 标签，本机 Antigravity 将在独立 worktree 自动实现、跑测试与 AEG 门禁并提交 PR。`,
+      `- 路由环节：\`${planRole}\` | 执行引擎：\`${engineLabel}\` | 会话耗时：\`${durationNote}\`${agyRes.conversationId ? ` | Session: \`${agyRes.conversationId}\`` : ''}`,
+      `> 若认可本方案，请给本 Issue 贴上 \`ai:implement\` 标签，本机主力订阅引擎将在独立 worktree 自动实现、跑测试与 AEG 门禁并提交 PR。`,
     ].join('\n');
 
     postIssueComment(repo, issue.number, dirs.tmp, commentBody);
@@ -1010,6 +1019,8 @@ function handlePlanIssue(config, opts, item, dirs) {
       issue: issue.number,
       action: 'plan',
       status: 'success',
+      provider: agyRes.providerId,
+      routedModel: agyRes.routedModel,
       conversationId: agyRes.conversationId,
       durationSeconds: agyRes.durationSeconds,
     };
@@ -1021,7 +1032,7 @@ function handlePlanIssue(config, opts, item, dirs) {
       issue,
       existingLabels,
       reason: String(err.message || err).slice(0, 200),
-      bodyText: `⚠️ 本机 Antigravity (\`ai:plan\`) 执行异常，已标记 \`status:blocked\`：\n\n\`\`\`text\n${String(err.message || err).slice(0, 1500)}\n\`\`\``,
+      bodyText: `⚠️ 本机 Worker (\`ai:plan\`) 执行异常，已标记 \`status:blocked\`：\n\n\`\`\`text\n${String(err.message || err).slice(0, 1500)}\n\`\`\``,
     });
     return { repo, issue: issue.number, action: 'plan', status: 'error', error: err.message };
   } finally {
@@ -1031,7 +1042,7 @@ function handlePlanIssue(config, opts, item, dirs) {
   }
 }
 
-function handleImplementIssue(config, opts, item, dirs) {
+async function handleImplementIssue(config, opts, item, dirs) {
   const { repoCfg, issue } = item;
   const repo = repoCfg.repo;
   const existingLabels = (issue.labels || []).map((l) => l.name);
@@ -1071,20 +1082,25 @@ function handleImplementIssue(config, opts, item, dirs) {
     const briefFile = path.join(dirs.briefs, `${slug}-impl-${Date.now()}.md`);
     fs.writeFileSync(briefFile, initialBrief, 'utf8');
 
-    let agyRes = invokeAgy({
-      agyBin: config.agyBin,
+    let agyRes = await invokeAgent({
+      config,
+      role: 'developer',
+      repoCfg,
       wtPath,
       briefDir: dirs.briefs,
       briefFile,
       mode: 'implement',
-      model: opts.model || config.defaultModel || null,
-      effort: opts.effort || config.defaultEffort || null,
+      model: opts.model || null,
+      effort: opts.effort || null,
       timeoutSeconds: config.implementTimeoutSeconds || 1800,
+      invokeAgyFn: invokeAgy,
+      runCommandFn: runCommand,
     });
+    let engineLabel = agyRes.providerLabel || 'Antigravity';
 
     let verifyRes = verifyWorktree(config, repoCfg, wtPath);
     let round = 0;
-    while (!verifyRes.ok && round < maxFixRounds && agyRes.conversationId) {
+    while (!verifyRes.ok && round < maxFixRounds && (agyRes.conversationId || agyRes.messages)) {
       round += 1;
       const fixBrief = buildPromptBrief({
         mode: 'implement',
@@ -1099,21 +1115,28 @@ function handleImplementIssue(config, opts, item, dirs) {
       const fixBriefFile = path.join(dirs.briefs, `${slug}-fix-${round}-${Date.now()}.md`);
       fs.writeFileSync(fixBriefFile, fixBrief, 'utf8');
 
-      agyRes = invokeAgy({
-        agyBin: config.agyBin,
+      agyRes = await invokeAgent({
+        config,
+        role: 'developer',
+        repoCfg,
         wtPath,
         briefDir: dirs.briefs,
         briefFile: fixBriefFile,
         mode: 'implement',
         resumeConversationId: agyRes.conversationId,
-        model: opts.model || config.defaultModel || null,
-        effort: opts.effort || config.defaultEffort || null,
+        resumeMessages: agyRes.messages || null,
+        model: opts.model || null,
+        effort: opts.effort || null,
         timeoutSeconds: config.fixTimeoutSeconds || 900,
+        invokeAgyFn: invokeAgy,
+        runCommandFn: runCommand,
       });
+      engineLabel = agyRes.providerLabel || engineLabel;
       verifyRes = verifyWorktree(config, repoCfg, wtPath);
     }
 
     cleanupBootstrapArtifacts(wtPath, bootstrapState);
+    runCommand('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
     const changedFiles = getChangedFiles(wtPath);
     const sensitiveHits = changedFiles.filter(isSensitivePath);
 
@@ -1121,7 +1144,7 @@ function handleImplementIssue(config, opts, item, dirs) {
     if (!verifyRes.ok) {
       blockReason = `独立质量验证未通过（已自愈重试 ${round} 轮）：\n\n\`\`\`text\n${verifyRes.summaryText.slice(0, 2500)}\n\`\`\``;
     } else if (changedFiles.length === 0) {
-      blockReason = `Antigravity 未产生可提交的代码改动（工作区无 diff）。请查看回复确认需求描述是否需要进一步明确：\n\n${agyRes.response.slice(0, 1200)}`;
+      blockReason = `${engineLabel} 未产生可提交的代码改动（工作区无 diff）。请查看回复确认需求描述是否需要进一步明确：\n\n${(agyRes.response || agyRes.error || '').slice(0, 1200)}`;
     } else if (sensitiveHits.length > 0) {
       blockReason = `检测到敏感路径变更，已中止自动提交并隔离清理：\n- ${sensitiveHits.join('\n- ')}`;
     }
@@ -1134,9 +1157,9 @@ function handleImplementIssue(config, opts, item, dirs) {
         issue,
         existingLabels,
         reason: `ai:implement 受阻 (${verifyRes.kind || 'check'})`,
-        bodyText: `⚠️ 本机 Antigravity (\`ai:implement\`) 已中止自动提交，已标记 \`status:blocked\`。\n\n${blockReason}`,
+        bodyText: `⚠️ 本机 ${engineLabel} (\`ai:implement\`) 已中止自动提交，已标记 \`status:blocked\`。\n\n${blockReason}`,
       });
-      return { repo, issue: issue.number, action: 'implement', status: 'blocked', rounds: round };
+      return { repo, issue: issue.number, action: 'implement', status: 'blocked', provider: agyRes.providerId, rounds: round };
     }
 
     runCommand('git', ['-C', wtPath, 'add', '-A']);
@@ -1151,16 +1174,17 @@ function handleImplementIssue(config, opts, item, dirs) {
       ``,
       `Closes #${issue.number}`,
       ``,
-      `## 改动摘要（由本机 Antigravity 自动实现）`,
+      `## 改动摘要（由本机 ${engineLabel} 自动实现）`,
       ``,
       agyRes.response.trim() ? agyRes.response.trim().slice(0, 6000) : `- 自动实现 #${issue.number}: ${cleanTitle}`,
       ``,
       `## 独立验收结果`,
       ``,
+      `- 执行引擎：\`${engineLabel}\``,
       `- 验证方式：\`${verifyRes.kind}\``,
       `- 详情：${verifyRes.summaryText}`,
       `- 自愈重试轮次：\`${round}\``,
-      `- Conversation：\`${agyRes.conversationId || 'unknown'}\``,
+      `- Session：\`${agyRes.conversationId || 'N/A'}\``,
       isDraft ? `- ⚠️ AEG 判定 \`require_approval\`，已按规范创建为 Draft PR，请人工重点审阅后决定是否合并。` : '',
     ].filter(Boolean).join('\n');
 
@@ -1212,7 +1236,7 @@ function handleImplementIssue(config, opts, item, dirs) {
       issue.number,
       dirs.tmp,
       [
-        `${commentPrefix}✅ 本机 Antigravity 已在独立 worktree 完成实现并通过独立验证${isDraft ? '（AEG 要求人工审批，已设为 Draft PR）' : ''}。`,
+        `${commentPrefix}✅ 本机 **${engineLabel}** 已在独立 worktree 完成实现并通过独立验证${isDraft ? '（AEG 要求人工审批，已设为 Draft PR）' : ''}。`,
         ``,
         `- **PR 链接**：${prUrl}`,
         `- **分支**：\`${branchName}\` → \`${defaultBranch}\``,
@@ -1235,6 +1259,7 @@ function handleImplementIssue(config, opts, item, dirs) {
       issue: issue.number,
       action: 'implement',
       status: 'pr_created',
+      provider: agyRes.providerId,
       prUrl,
       branch: branchName,
       draft: isDraft,
@@ -1248,7 +1273,7 @@ function handleImplementIssue(config, opts, item, dirs) {
       issue,
       existingLabels,
       reason: String(err.message || err).slice(0, 200),
-      bodyText: `⚠️ 本机 Antigravity (\`ai:implement\`) 执行异常，已标记 \`status:blocked\`：\n\n\`\`\`text\n${String(err.message || err).slice(0, 1500)}\n\`\`\``,
+      bodyText: `⚠️ 本机 Worker (\`ai:implement\`) 执行异常，已标记 \`status:blocked\`：\n\n\`\`\`text\n${String(err.message || err).slice(0, 1500)}\n\`\`\``,
     });
     return { repo, issue: issue.number, action: 'implement', status: 'error', error: err.message };
   } finally {
@@ -1258,7 +1283,7 @@ function handleImplementIssue(config, opts, item, dirs) {
   }
 }
 
-export function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2)) {
   const opts = parseCliArgs(argv);
   if (opts.help) {
     console.log([
@@ -1268,8 +1293,8 @@ export function main(argv = process.argv.slice(2)) {
       '  --mode <all|plan|implement>',
       '  --continuous         Process queue sequentially up to --max-issues (default 5)',
       '  --max-issues <N>     Max Issues to handle in this run (default 1, or 5 with --continuous)',
-      '  --dry-run            Verify queue and authorization without modifying GitHub or invoking agy',
-      '  --model <name>       Override Antigravity model',
+      '  --dry-run            Verify queue and authorization without modifying GitHub or invoking AI',
+      '  --model <name>       Override active provider model',
       '  --effort <level>     Override reasoning effort (low|medium|high|xhigh|max)',
     ].join('\n'));
     return 0;
@@ -1335,8 +1360,8 @@ export function main(argv = process.argv.slice(2)) {
     const results = [];
     for (const item of toProcess) {
       const result = item.action === 'plan'
-        ? handlePlanIssue(config, opts, item, dirs)
-        : handleImplementIssue(config, opts, item, dirs);
+        ? await handlePlanIssue(config, opts, item, dirs)
+        : await handleImplementIssue(config, opts, item, dirs);
       results.push(result);
     }
 
@@ -1366,11 +1391,12 @@ const isEntryPoint = (() => {
 })();
 
 if (isEntryPoint) {
-  try {
-    const code = main(process.argv.slice(2));
-    process.exitCode = code;
-  } catch (err) {
-    console.error(`[antigravity-worker] ${err?.stack || err}`);
-    process.exitCode = 1;
-  }
+  main(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((err) => {
+      console.error(`[antigravity-worker] ${err?.stack || err}`);
+      process.exitCode = 1;
+    });
 }

@@ -261,6 +261,31 @@
       background: var(--card);
       color: var(--text);
     }
+    .routing-panel { display: flex; flex-direction: column; gap: 12px; }
+    .routing-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 10px;
+      align-items: end;
+    }
+    .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    .field input[type="text"], .field input[type="url"], .field input[type="password"] {
+      font: inherit; font-size: 13px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--card); color: var(--text); padding: 7px 10px; width: 100%;
+    }
+    .check-toggle {
+      display: inline-flex; align-items: center; gap: 7px; padding: 7px 10px;
+      border: 1px solid var(--border); border-radius: 8px; background: var(--card);
+      color: var(--text); font-size: 13px; cursor: pointer;
+    }
+    .role-pills { display: flex; flex-wrap: wrap; gap: 7px; }
+    .role-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+      border-radius: 8px; font-size: 12px; border: 1px solid var(--border);
+      background: var(--card); color: var(--text);
+    }
+    .role-pill.free { border-color: rgba(16, 185, 129, 0.45); background: var(--green-bg); }
+    .role-pill.sub { border-color: rgba(56, 189, 248, 0.45); background: var(--blue-bg); }
   </style>
 </head>
 <body>
@@ -319,6 +344,47 @@
         <span style="font-size:12px;color:var(--muted)" id="ideasMeta"></span>
       </div>
       <div class="idea-list" id="ideaList"></div>
+    </section>
+
+    <section class="panel routing-panel" id="routingSection">
+      <div class="section-head" style="margin-bottom:0;">
+        <h2>🧠 模型分层路由与主力订阅切换</h2>
+        <span style="font-size:12px;color:var(--muted)">核心开发/架构拍板走当月主力订阅 · 需求初稿/P2调研/常规审查/告警初诊走 FreeLLMAPI 免费池</span>
+      </div>
+      <div class="routing-grid">
+        <label class="field">
+          <span>当月主力订阅模型（按月无缝切换）</span>
+          <select id="subProviderSelect"></select>
+        </label>
+        <label class="field">
+          <span>FreeLLMAPI 本机网关地址（桌面版默认 31415）</span>
+          <input type="url" id="flBaseUrlInput" placeholder="http://127.0.0.1:31415/v1" />
+        </label>
+        <label class="field">
+          <span>FreeLLMAPI 统一 Key <span id="flKeyStatusBadge" style="color:var(--green)"></span></span>
+          <input type="password" id="flApiKeyInput" placeholder="粘贴桌面版 Copy Key（留空保持已存密钥）" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>FreeLLMAPI 路由策略</span>
+          <select id="flModelSelect">
+            <option value="auto:smart">auto:smart（优先高智商免费模型）</option>
+            <option value="auto:balanced">auto:balanced（稳定+速度均衡）</option>
+            <option value="auto:reliable">auto:reliable（优先最高可用率）</option>
+            <option value="auto:fast">auto:fast（优先极速响应）</option>
+            <option value="auto">auto（按你在桌面端排的 Fallback 链）</option>
+          </select>
+        </label>
+        <label class="check-toggle">
+          <input type="checkbox" id="flEnabledCheckbox" />
+          <span>启用 FreeLLMAPI 免费池分流</span>
+        </label>
+        <div class="controls">
+          <button id="btnProbeFreeLlmApi">探测连通</button>
+          <button id="btnSaveModelSettings" class="primary">保存配置</button>
+        </div>
+      </div>
+      <div style="font-size:12px;color:var(--muted)" id="flProbeStatus">等待探测 FreeLLMAPI 状态...</div>
+      <div class="role-pills" id="roleRoutingPills"></div>
     </section>
 
     <section>
@@ -430,10 +496,27 @@
         pills.push('<span class="pill warn">定时任务：未注册</span>');
       }
       pills.push(lock.active
-        ? `<span class="pill active">Antigravity 正在处理任务 (PID ${esc(lock.pid)})</span>`
+        ? `<span class="pill active">主力 AI 正在处理任务 (PID ${esc(lock.pid)})</span>`
         : '<span class="pill">Worker 空闲待命（0 额度消耗）</span>');
+      const mr = data.modelRouting || {};
+      const flCfg = mr.providers?.freellmapi || {};
+      const subLabel = mr.providers?.[mr.activeSubscription]?.label || mr.activeSubscription || 'Antigravity';
+      pills.push(`<span class="pill active">主力订阅：${esc(subLabel)}</span>`);
+      const flH = data.freeLlmApiHealth || {};
+      if (flH.reachable && flCfg.enabled) {
+        pills.push(`<span class="pill ok">FreeLLMAPI 已启用 (${esc(flH.modelCount || 0)} 模型)</span>`);
+      } else if (flH.reachable) {
+        pills.push(`<span class="pill warn">FreeLLMAPI 已运行（尚未开启分流）</span>`);
+      } else if (flCfg.enabled && flH.serverUp && !flH.authOk) {
+        pills.push('<span class="pill err">FreeLLMAPI Key 无效或缺失</span>');
+      } else if (flCfg.enabled) {
+        pills.push('<span class="pill err">FreeLLMAPI 未连接（请启动桌面版）</span>');
+      } else {
+        pills.push('<span class="pill">FreeLLMAPI 未启用</span>');
+      }
       pills.push('<span class="pill">通知策略：仅 Blocked / 需人工决策提醒</span>');
       document.getElementById('statusPills').innerHTML = pills.join('');
+      renderModelRoutingPanel(data.modelRouting, data.freeLlmApiHealth);
 
       const blockedItems = data.kanban?.blocked || [];
       const blockedBanner = document.getElementById('blockedBanner');
@@ -734,6 +817,132 @@
       const repo = document.getElementById('ideaRepoSelect').value;
       const ok = await postAction('/api/ideas', { idea, repo });
       if (ok) input.value = '';
+    });
+
+    function updateFreeLlmProbeStatus(probe, flEnabled) {
+      const el = document.getElementById('flProbeStatus');
+      if (!el) return;
+      if (!probe) {
+        el.textContent = flEnabled ? 'FreeLLMAPI 已开启，点击“探测连通”检查可用模型。' : '安装并启动 FreeLLMAPI 桌面版后，填入 Copy Key 并勾选启用即可生效。';
+        el.style.color = 'var(--muted)';
+        return;
+      }
+      if (probe.reachable) {
+        const samples = (probe.sampleModels || []).slice(0, 4).join(', ');
+        el.textContent = `✅ FreeLLMAPI 已连通：共检测到 ${probe.modelCount} 个可用模型${samples ? `（示例: ${samples}）` : ''}${flEnabled ? '' : ' — 请勾选“启用 FreeLLMAPI 免费池分流”并保存'}`;
+        el.style.color = 'var(--green)';
+      } else if (probe.serverUp && !probe.authOk) {
+        el.textContent = `⚠️ FreeLLMAPI 桌面端已在运行，但缺少/错误统一 Key（请在桌面端托盘点击 Copy Key 后粘贴到上方）`;
+        el.style.color = 'var(--amber)';
+      } else {
+        el.textContent = `ℹ️ ${probe.error || '未检测到运行中的 FreeLLMAPI（若暂不开启，所有任务会自动走当前主力订阅）'}`;
+        el.style.color = 'var(--muted)';
+      }
+    }
+
+    function renderModelRoutingPanel(mr, probe) {
+      if (!mr) return;
+      const subSel = document.getElementById('subProviderSelect');
+      const opts = mr.subscriptionOptions || [];
+      subSel.innerHTML = opts
+        .map((o) => `<option value="${esc(o.id)}">${esc(o.label)} (${esc(o.driver)})</option>`)
+        .join('');
+      if ([...subSel.options].some((o) => o.value === mr.activeSubscription)) {
+        subSel.value = mr.activeSubscription;
+      }
+
+      const fl = mr.providers?.freellmapi || {};
+      const urlInput = document.getElementById('flBaseUrlInput');
+      if (document.activeElement !== urlInput) {
+        urlInput.value = fl.baseUrl || 'http://127.0.0.1:31415/v1';
+      }
+      const modelSel = document.getElementById('flModelSelect');
+      const flModel = fl.model || 'auto:smart';
+      if (![...modelSel.options].some((o) => o.value === flModel)) {
+        const opt = document.createElement('option');
+        opt.value = flModel;
+        opt.textContent = flModel;
+        modelSel.appendChild(opt);
+      }
+      modelSel.value = flModel;
+      document.getElementById('flEnabledCheckbox').checked = Boolean(fl.enabled);
+
+      const keyBadge = document.getElementById('flKeyStatusBadge');
+      keyBadge.textContent = fl.hasApiKey ? `（已存: ${fl.apiKeyMasked}）` : '（未填 Key）';
+      keyBadge.style.color = fl.hasApiKey ? 'var(--green)' : 'var(--amber)';
+
+      updateFreeLlmProbeStatus(probe, Boolean(fl.enabled));
+
+      const pillsEl = document.getElementById('roleRoutingPills');
+      const resolved = mr.resolvedRoles || {};
+      pillsEl.innerHTML = Object.values(resolved).map((r) => {
+        const isFree = r.providerId === 'freellmapi';
+        const fallbackNote = r.reason === 'free_pool_disabled' ? '（未启用，暂走主力）' : r.reason === 'repo_forbids_free_pool' ? '（受保护仓，走主力）' : '';
+        return `<span class="role-pill ${isFree ? 'free' : 'sub'}"><strong>${esc(r.label)}</strong> → ${esc(r.providerLabel)}${r.model ? ` [${esc(r.model)}]` : ''} ${esc(fallbackNote)}</span>`;
+      }).join('');
+    }
+
+    async function postSettingsJson(endpoint, body = {}) {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Dashboard-Token': CSRF_TOKEN,
+        },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      return data;
+    }
+
+    document.getElementById('btnProbeFreeLlmApi').addEventListener('click', async () => {
+      const btn = document.getElementById('btnProbeFreeLlmApi');
+      btn.disabled = true;
+      try {
+        const baseUrl = document.getElementById('flBaseUrlInput').value.trim();
+        const apiKey = document.getElementById('flApiKeyInput').value.trim();
+        const data = await postSettingsJson('/api/settings/test-freellmapi', { baseUrl, apiKey });
+        updateFreeLlmProbeStatus(data.probe, document.getElementById('flEnabledCheckbox').checked);
+        showToast(data.probe?.reachable ? `FreeLLMAPI 连通成功 (${data.probe.modelCount} 模型)` : (data.probe?.error || '未连通'));
+      } catch (err) {
+        showToast('探测失败: ' + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById('btnSaveModelSettings').addEventListener('click', async () => {
+      const btn = document.getElementById('btnSaveModelSettings');
+      btn.disabled = true;
+      try {
+        const activeSubscription = document.getElementById('subProviderSelect').value;
+        const baseUrl = document.getElementById('flBaseUrlInput').value.trim();
+        const apiKey = document.getElementById('flApiKeyInput').value.trim();
+        const model = document.getElementById('flModelSelect').value.trim();
+        const enabled = document.getElementById('flEnabledCheckbox').checked;
+        const payload = {
+          activeSubscription,
+          freellmapi: { baseUrl, model, enabled },
+        };
+        if (apiKey) payload.freellmapi.apiKey = apiKey;
+
+        const data = await postSettingsJson('/api/settings/models', payload);
+        document.getElementById('flApiKeyInput').value = '';
+        if (currentData) {
+          currentData.modelRouting = data.modelRouting;
+          currentData.freeLlmApiHealth = data.freeLlmApiHealth;
+        }
+        renderModelRoutingPanel(data.modelRouting, data.freeLlmApiHealth);
+        fetchOverview(true);
+        showToast('模型路由与主力订阅设置已保存');
+      } catch (err) {
+        showToast('保存失败: ' + err.message);
+      } finally {
+        btn.disabled = false;
+      }
     });
 
     document.getElementById('btnTheme').addEventListener('click', () => {

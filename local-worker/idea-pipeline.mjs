@@ -26,6 +26,7 @@ import {
   verifyWorktree,
 } from './antigravity-worker.mjs';
 import { notifyIfBlocked } from './notifier.mjs';
+import { invokeAgent, invokeAgentJsonVerdict, selectCodeReviewRole } from './agent-runner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -534,7 +535,7 @@ function blockIdea({ config, repoCfg, dirs, ideaStorePath, ideaRecord, role, rea
   return ideaRecord;
 }
 
-function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model, effort }) {
+async function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model, effort }) {
   const maxSpecRounds = config.pipeline?.maxSpecRounds ?? 2;
   const setup = setupWorktree(repoCfg, dirs.worktrees, `idea-${ideaRecord.id.slice(0, 8)}`, 'plan');
   const wtPath = setup.wtPath;
@@ -543,6 +544,7 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
     let feedback = '';
     let spec = null;
     let specReview = null;
+    ideaRecord.modelTrace = ideaRecord.modelTrace || {};
 
     for (let round = 1; round <= maxSpecRounds; round += 1) {
       ideaRecord.stage = 'refining';
@@ -562,8 +564,10 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
       fs.mkdirSync(dirs.briefs, { recursive: true });
       fs.writeFileSync(briefFile, refinerBrief, 'utf8');
 
-      const { res: refRes, verdict: refVerdict } = invokeAgyJsonVerdict({
+      const { res: refRes, verdict: refVerdict } = await invokeAgentJsonVerdict({
         config,
+        role: 'idea_refiner',
+        repoCfg,
         wtPath,
         dirs,
         briefFile,
@@ -574,7 +578,14 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
         model,
         effort,
         timeoutSeconds: config.planTimeoutSeconds || 600,
+        includeRepoContext: true,
+        extractVerdictFn: extractStructuredVerdict,
+        invokeAgyFn: invokeAgy,
+        runCommandFn: runCommand,
       });
+      const ai1Label = refRes.providerLabel || 'AI 1';
+      ideaRecord.modelTrace.ai1 = ai1Label;
+
       if (!refVerdict) {
         blockIdea({
           config,
@@ -583,7 +594,7 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
           ideaStorePath,
           ideaRecord,
           role: 'AI 1 · 需求细化师',
-          reason: refRes.error || refRes.stderr || '需求细化输出未包含有效 JSON 方案结构',
+          reason: `[${ai1Label}] ${refRes.error || refRes.stderr || '需求细化输出未包含有效 JSON 方案结构'}`,
         });
         return { ok: false };
       }
@@ -596,7 +607,7 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
           ideaStorePath,
           ideaRecord,
           role: 'AI 1 · 需求细化师',
-          reason: '需要你澄清核心需求细节后再继续',
+          reason: `[${ai1Label}] 需要你澄清核心需求细节后再继续`,
           questions: Array.isArray(refVerdict.questions) ? refVerdict.questions : [],
         });
         return { ok: false };
@@ -604,7 +615,14 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
 
       spec = refVerdict;
       ideaRecord.spec = spec;
-      pushTimeline(ideaStorePath, ideaRecord, 'AI 1 · 需求细化师', 'done', `${spec.title} (目标文件: ${(spec.targetFiles || []).join(', ')})`, round);
+      pushTimeline(
+        ideaStorePath,
+        ideaRecord,
+        `AI 1 · 需求细化师 (${ai1Label})`,
+        'done',
+        `${spec.title} (目标文件: ${(spec.targetFiles || []).join(', ')})`,
+        round,
+      );
 
       ideaRecord.stage = 'spec_review';
       ideaRecord.currentStep = 2;
@@ -622,8 +640,10 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
       const revBriefFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-spec-review-${round}.md`);
       fs.writeFileSync(revBriefFile, reviewerBrief, 'utf8');
 
-      const { res: revRes, verdict: parsedSpecReview } = invokeAgyJsonVerdict({
+      const { res: revRes, verdict: parsedSpecReview } = await invokeAgentJsonVerdict({
         config,
+        role: 'spec_reviewer',
+        repoCfg,
         wtPath,
         dirs,
         briefFile: revBriefFile,
@@ -634,7 +654,13 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
         model,
         effort,
         timeoutSeconds: config.planTimeoutSeconds || 600,
+        includeRepoContext: true,
+        extractVerdictFn: extractStructuredVerdict,
+        invokeAgyFn: invokeAgy,
+        runCommandFn: runCommand,
       });
+      const ai2Label = revRes.providerLabel || 'AI 2';
+      ideaRecord.modelTrace.ai2 = ai2Label;
 
       specReview = parsedSpecReview;
       if (!specReview) {
@@ -645,7 +671,7 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
           ideaStorePath,
           ideaRecord,
           role: 'AI 2 · 方案评审官',
-          reason: revRes.error || revRes.stderr || '方案评审未输出有效 JSON 评审结论',
+          reason: `[${ai2Label}] ${revRes.error || revRes.stderr || '方案评审未输出有效 JSON 评审结论'}`,
         });
         return { ok: false };
       }
@@ -658,7 +684,7 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
           ideaStorePath,
           ideaRecord,
           role: 'AI 2 · 方案评审官',
-          reason: specReview.feedback || '方案评审认为存在需人工抉择的边界问题',
+          reason: `[${ai2Label}] ${specReview.feedback || '方案评审认为存在需人工抉择的边界问题'}`,
           questions: Array.isArray(specReview.questions) ? specReview.questions : [],
         });
         return { ok: false };
@@ -666,12 +692,19 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
 
       if (specReview.verdict === 'APPROVE') {
         ideaRecord.specReviewerNotes = specReview.riskNotes || specReview.feedback || '';
-        pushTimeline(ideaStorePath, ideaRecord, 'AI 2 · 方案评审官', 'approved', specReview.feedback || '方案审查通过', round);
+        pushTimeline(
+          ideaStorePath,
+          ideaRecord,
+          `AI 2 · 方案评审官 (${ai2Label})`,
+          'approved',
+          specReview.feedback || '方案审查通过',
+          round,
+        );
         break;
       }
 
       feedback = specReview.feedback || '请进一步细化方案边界并补充测试验证点';
-      pushTimeline(ideaStorePath, ideaRecord, 'AI 2 · 方案评审官', 'revise', feedback, round);
+      pushTimeline(ideaStorePath, ideaRecord, `AI 2 · 方案评审官 (${ai2Label})`, 'revise', feedback, round);
       if (round === maxSpecRounds) {
         blockIdea({
           config,
@@ -680,7 +713,7 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
           ideaStorePath,
           ideaRecord,
           role: 'AI 2 · 方案评审官',
-          reason: `方案经过 ${maxSpecRounds} 轮内部修订仍未通过：${feedback}`,
+          reason: `[${ai2Label}] 方案经过 ${maxSpecRounds} 轮内部修订仍未通过：${feedback}`,
         });
         return { ok: false };
       }
@@ -761,7 +794,7 @@ function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model,
   }
 }
 
-function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, spec, issueType, priority, model, effort }) {
+async function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, spec, issueType, priority, model, effort }) {
   const maxFixRounds = config.pipeline?.maxFixRounds ?? config.maxFixRounds ?? 2;
   const maxReviewRounds = config.pipeline?.maxReviewRounds ?? 2;
 
@@ -774,6 +807,7 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
     const branchName = setup.branchName;
     const defaultBranch = setup.defaultBranch;
     bootstrapState = bootstrapWorktree(repoCfg, wtPath);
+    ideaRecord.modelTrace = ideaRecord.modelTrace || {};
 
     const hasAeg = fs.existsSync(path.join(wtPath, '.engineering-guard'));
     ideaRecord.stage = 'developing';
@@ -794,8 +828,10 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
     const devBriefFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-dev-1.md`);
     fs.writeFileSync(devBriefFile, devBrief, 'utf8');
 
-    let agyDevRes = invokeAgy({
-      agyBin: config.agyBin,
+    let agyDevRes = await invokeAgent({
+      config,
+      role: 'developer',
+      repoCfg,
       wtPath,
       briefDir: dirs.briefs,
       briefFile: devBriefFile,
@@ -803,12 +839,16 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
       model,
       effort,
       timeoutSeconds: config.implementTimeoutSeconds || 1800,
+      invokeAgyFn: invokeAgy,
+      runCommandFn: runCommand,
     });
+    let ai3Label = agyDevRes.providerLabel || 'AI 3';
+    ideaRecord.modelTrace.ai3 = ai3Label;
 
-    const runVerificationWithSelfHeal = () => {
+    const runVerificationWithSelfHeal = async () => {
       let verifyRes = verifyWorktree(config, repoCfg, wtPath);
       let fixRound = 0;
-      while (!verifyRes.ok && fixRound < maxFixRounds && agyDevRes.conversationId) {
+      while (!verifyRes.ok && fixRound < maxFixRounds && (agyDevRes.conversationId || agyDevRes.messages)) {
         fixRound += 1;
         const fixBrief = [
           `# Fix Verification Failures (Pass #${fixRound})`,
@@ -821,23 +861,30 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
         ].join('\n');
         const fixFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-fix-${fixRound}-${Date.now()}.md`);
         fs.writeFileSync(fixFile, fixBrief, 'utf8');
-        agyDevRes = invokeAgy({
-          agyBin: config.agyBin,
+        agyDevRes = await invokeAgent({
+          config,
+          role: 'developer',
+          repoCfg,
           wtPath,
           briefDir: dirs.briefs,
           briefFile: fixFile,
           mode: 'implement',
           resumeConversationId: agyDevRes.conversationId,
+          resumeMessages: agyDevRes.messages || null,
           model,
           effort,
           timeoutSeconds: config.fixTimeoutSeconds || 900,
+          invokeAgyFn: invokeAgy,
+          runCommandFn: runCommand,
         });
+        ai3Label = agyDevRes.providerLabel || ai3Label;
+        ideaRecord.modelTrace.ai3 = ai3Label;
         verifyRes = verifyWorktree(config, repoCfg, wtPath);
       }
       return { verifyRes, fixRound };
     };
 
-    let { verifyRes, fixRound } = runVerificationWithSelfHeal();
+    let { verifyRes, fixRound } = await runVerificationWithSelfHeal();
     if (!verifyRes.ok) {
       blockIdea({
         config,
@@ -846,12 +893,19 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
         ideaStorePath,
         ideaRecord,
         role: 'AI 3 · 研发工程师',
-        reason: `自愈重试 ${fixRound} 轮后独立验证仍失败：${verifyRes.summaryText.slice(0, 500)}`,
+        reason: `[${ai3Label}] 自愈重试 ${fixRound} 轮后独立验证仍失败：${verifyRes.summaryText.slice(0, 500)}`,
       });
       return { ok: false };
     }
 
-    pushTimeline(ideaStorePath, ideaRecord, 'AI 3 · 研发工程师', 'done', `实现完成并通过独立验证 (${verifyRes.summaryText})`, fixRound + 1);
+    pushTimeline(
+      ideaStorePath,
+      ideaRecord,
+      `AI 3 · 研发工程师 (${ai3Label})`,
+      'done',
+      `实现完成并通过独立验证 (${verifyRes.summaryText})`,
+      fixRound + 1,
+    );
 
     let reviewVerdict = null;
     for (let reviewRound = 1; reviewRound <= maxReviewRounds; reviewRound += 1) {
@@ -866,7 +920,7 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
           ideaStorePath,
           ideaRecord,
           role: 'AI 3 · 研发工程师',
-          reason: '未产生可提交的代码改动，请补充明确预期后继续',
+          reason: `[${ai3Label}] 未产生可提交的代码改动，请补充明确预期后继续`,
         });
         return { ok: false };
       }
@@ -907,8 +961,11 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
       const trackedDiffBeforeReview =
         runCommand('git', ['-C', wtPath, 'diff', 'HEAD'], { allowFailure: true }).stdout || '';
 
-      const { res: revRes, verdict: parsedReviewVerdict } = invokeAgyJsonVerdict({
+      const reviewRole = selectCodeReviewRole(verifyRes);
+      const { res: revRes, verdict: parsedReviewVerdict } = await invokeAgentJsonVerdict({
         config,
+        role: reviewRole,
+        repoCfg,
         wtPath,
         dirs,
         briefFile: revBriefFile,
@@ -919,7 +976,13 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
         model,
         effort,
         timeoutSeconds: config.planTimeoutSeconds || 600,
+        extraContextFiles: [diffFilePath],
+        extractVerdictFn: extractStructuredVerdict,
+        invokeAgyFn: invokeAgy,
+        runCommandFn: runCommand,
       });
+      const ai4Label = revRes.providerLabel || 'AI 4';
+      ideaRecord.modelTrace.ai4 = ai4Label;
 
       cleanupBootstrapArtifacts(wtPath, { createdJunctions: [], createdVenvDir: null });
       runCommand('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
@@ -937,8 +1000,8 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
           role: 'AI 4 · 独立审查官',
           reason:
             unauthorizedReviewEdits.length > 0
-              ? `独立审查阶段意外修改了仓库文件: ${unauthorizedReviewEdits.join(', ')}`
-              : '独立审查阶段意外修改了待审代码 diff',
+              ? `[${ai4Label}] 独立审查阶段意外修改了仓库文件: ${unauthorizedReviewEdits.join(', ')}`
+              : `[${ai4Label}] 独立审查阶段意外修改了待审代码 diff`,
         });
         return { ok: false };
       }
@@ -952,7 +1015,7 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
           ideaStorePath,
           ideaRecord,
           role: 'AI 4 · 独立审查官',
-          reason: revRes.error || revRes.stderr || '独立代码审查未返回有效 JSON 结论',
+          reason: `[${ai4Label}] ${revRes.error || revRes.stderr || '独立代码审查未返回有效 JSON 结论'}`,
         });
         return { ok: false };
       }
@@ -965,7 +1028,7 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
           ideaStorePath,
           ideaRecord,
           role: 'AI 4 · 独立审查官',
-          reason: reviewVerdict.summary || '代码审查需要人工确认设计或业务边界',
+          reason: `[${ai4Label}] ${reviewVerdict.summary || '代码审查需要人工确认设计或业务边界'}`,
           questions: Array.isArray(reviewVerdict.questions) ? reviewVerdict.questions : [],
         });
         return { ok: false };
@@ -973,20 +1036,27 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
 
       if (reviewVerdict.verdict === 'APPROVE') {
         ideaRecord.codeReviewSummary = reviewVerdict.summary || '独立审查通过';
-        pushTimeline(ideaStorePath, ideaRecord, 'AI 4 · 独立审查官', 'approved', ideaRecord.codeReviewSummary, reviewRound);
+        pushTimeline(
+          ideaStorePath,
+          ideaRecord,
+          `AI 4 · 独立审查官 (${ai4Label})`,
+          'approved',
+          ideaRecord.codeReviewSummary,
+          reviewRound,
+        );
         break;
       }
 
       pushTimeline(
         ideaStorePath,
         ideaRecord,
-        'AI 4 · 独立审查官',
+        `AI 4 · 独立审查官 (${ai4Label})`,
         'request_changes',
         `${reviewVerdict.summary || ''} ${(reviewVerdict.issues || []).join('; ')}`,
         reviewRound,
       );
 
-      if (reviewRound === maxReviewRounds || !agyDevRes.conversationId) {
+      if (reviewRound === maxReviewRounds || (!agyDevRes.conversationId && !agyDevRes.messages)) {
         blockIdea({
           config,
           repoCfg,
@@ -994,7 +1064,7 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
           ideaStorePath,
           ideaRecord,
           role: 'AI 4 · 独立审查官',
-          reason: `经过 ${maxReviewRounds} 轮审查返工仍未通过：${(reviewVerdict.issues || []).join('; ') || reviewVerdict.summary}`,
+          reason: `[${ai4Label}] 经过 ${maxReviewRounds} 轮审查返工仍未通过：${(reviewVerdict.issues || []).join('; ') || reviewVerdict.summary}`,
         });
         return { ok: false };
       }
@@ -1015,19 +1085,26 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
       const reworkFile = path.join(dirs.briefs, `idea-${ideaRecord.id}-rework-${reviewRound}.md`);
       fs.writeFileSync(reworkFile, reworkBrief, 'utf8');
 
-      agyDevRes = invokeAgy({
-        agyBin: config.agyBin,
+      agyDevRes = await invokeAgent({
+        config,
+        role: 'developer',
+        repoCfg,
         wtPath,
         briefDir: dirs.briefs,
         briefFile: reworkFile,
         mode: 'implement',
         resumeConversationId: agyDevRes.conversationId,
+        resumeMessages: agyDevRes.messages || null,
         model,
         effort,
         timeoutSeconds: config.fixTimeoutSeconds || 900,
+        invokeAgyFn: invokeAgy,
+        runCommandFn: runCommand,
       });
+      ai3Label = agyDevRes.providerLabel || ai3Label;
+      ideaRecord.modelTrace.ai3 = ai3Label;
 
-      const recheck = runVerificationWithSelfHeal();
+      const recheck = await runVerificationWithSelfHeal();
       verifyRes = recheck.verifyRes;
       if (!verifyRes.ok) {
         blockIdea({
@@ -1037,11 +1114,18 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
           ideaStorePath,
           ideaRecord,
           role: 'AI 3 · 研发工程师',
-          reason: `按审查意见返工后验证失败：${verifyRes.summaryText.slice(0, 500)}`,
+          reason: `[${ai3Label}] 按审查意见返工后验证失败：${verifyRes.summaryText.slice(0, 500)}`,
         });
         return { ok: false };
       }
-      pushTimeline(ideaStorePath, ideaRecord, 'AI 3 · 研发工程师', 'reworked', `已完成返工并通过独立验证 (${verifyRes.summaryText})`, reviewRound);
+      pushTimeline(
+        ideaStorePath,
+        ideaRecord,
+        `AI 3 · 研发工程师 (${ai3Label})`,
+        'reworked',
+        `已完成返工并通过独立验证 (${verifyRes.summaryText})`,
+        reviewRound,
+      );
     }
 
     cleanupBootstrapArtifacts(wtPath, bootstrapState);
@@ -1067,6 +1151,7 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
     runCommand('git', ['-C', wtPath, 'push', '-u', 'origin', branchName], { timeoutMs: 120000 });
 
     const isDraft = Boolean(verifyRes.aeg?.requireApproval);
+    const trace = ideaRecord.modelTrace || {};
     const prBody = [
       `## 关联 Issue`,
       ``,
@@ -1074,10 +1159,10 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
       ``,
       `## 4-AI 接力摘要`,
       ``,
-      `- **① 需求细化 (AI 1)**：${spec.problem}`,
-      `- **② 方案评审 (AI 2)**：${ideaRecord.specReviewerNotes || '通过'}`,
-      `- **③ 自动开发 (AI 3)**：${agyDevRes.response.trim().slice(0, 3000) || cleanTitle}`,
-      `- **④ 独立审查 (AI 4)**：${ideaRecord.codeReviewSummary || 'APPROVE'}`,
+      `- **① 需求细化 (AI 1 · ${trace.ai1 || 'AI 1'})**：${spec.problem}`,
+      `- **② 方案评审 (AI 2 · ${trace.ai2 || 'AI 2'})**：${ideaRecord.specReviewerNotes || '通过'}`,
+      `- **③ 自动开发 (AI 3 · ${trace.ai3 || ai3Label})**：${agyDevRes.response.trim().slice(0, 3000) || cleanTitle}`,
+      `- **④ 独立审查 (AI 4 · ${trace.ai4 || 'AI 4'})**：${ideaRecord.codeReviewSummary || 'APPROVE'}`,
       ``,
       `## 独立验收结果`,
       ``,
@@ -1193,7 +1278,7 @@ function runDevAndCodeReviewRelay({ config, repoCfg, dirs, ideaStorePath, ideaRe
 /**
  * Execute the 4-AI Idea-to-PR pipeline end-to-end while holding the worker lock.
  */
-export function runIdeaPipeline({ config, ideaRecord, dirs, model = null, effort = null }) {
+export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, effort = null }) {
   const ideaStorePath = path.join(dirs.state, 'ideas.json');
   const lockPath = path.join(dirs.state, 'worker.lock');
   const repoCfg = (config.repos || []).find((r) => r.repo === ideaRecord.repo);
@@ -1210,7 +1295,7 @@ export function runIdeaPipeline({ config, ideaRecord, dirs, model = null, effort
     let priority = ['priority:p0', 'priority:p1', 'priority:p2'].includes(spec?.priority) ? spec.priority : 'priority:p2';
 
     if (!spec || !ideaRecord.issueNumber) {
-      const specResult = runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model, effort });
+      const specResult = await runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, model, effort });
       if (!specResult.ok) {
         appendLog(dirs.logs, {
           timestamp: new Date().toISOString(),
@@ -1238,7 +1323,7 @@ export function runIdeaPipeline({ config, ideaRecord, dirs, model = null, effort
       }
     }
 
-    runDevAndCodeReviewRelay({
+    await runDevAndCodeReviewRelay({
       config,
       repoCfg,
       dirs,
@@ -1258,6 +1343,7 @@ export function runIdeaPipeline({ config, ideaRecord, dirs, model = null, effort
       repo: ideaRecord.repo,
       issueNumber: ideaRecord.issueNumber,
       prUrl: ideaRecord.prUrl || null,
+      modelTrace: ideaRecord.modelTrace || null,
     });
     return ideaRecord;
   } finally {
@@ -1314,7 +1400,7 @@ const isEntryPoint = (() => {
 })();
 
 if (isEntryPoint) {
-  try {
+  (async () => {
     const opts = parsePipelineArgs(process.argv.slice(2));
     const config = JSON.parse(fs.readFileSync(opts.configPath, 'utf8'));
     const stateDir = path.join(__dirname, '.state');
@@ -1370,21 +1456,22 @@ if (isEntryPoint) {
         codeReviewSummary: null,
         questionsForUser: [],
         blockedReason: null,
+        modelTrace: {},
         timeline: [],
       };
     }
 
-    const result = runIdeaPipeline({
+    const result = await runIdeaPipeline({
       config,
       ideaRecord,
       dirs,
-      model: opts.model || config.defaultModel || null,
+      model: opts.model || null,
       effort: opts.effort || config.defaultEffort || null,
     });
     console.log(JSON.stringify(result, null, 2));
     process.exitCode = result.stage === 'pr_ready' ? 0 : 2;
-  } catch (err) {
+  })().catch((err) => {
     console.error(`[idea-pipeline] ${err?.stack || err}`);
     process.exitCode = 1;
-  }
+  });
 }

@@ -7,6 +7,14 @@ import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { isPidAlive } from './antigravity-worker.mjs';
+import {
+  DEFAULT_ROLE_ROUTING,
+  isLoopbackHttpUrl,
+  normalizeProvidersConfig,
+  probeOpenAiEndpoint,
+  resolveProviderApiKey,
+  sanitizeModelRoutingForUi,
+} from './agent-runner.mjs';
 import { loadIdeasStore, resolveTargetRepo, upsertIdeaRecord } from './idea-pipeline.mjs';
 import { deriveProjectStatus } from './project-sync.mjs';
 
@@ -148,6 +156,87 @@ export function validateIdeaReply(body) {
     return { ok: false, error: '回复内容请控制在 4000 字符以内。' };
   }
   return { ok: true, value: { reply } };
+}
+
+/**
+ * Validate and sanitize model routing & FreeLLMAPI settings updates against `repos*.json`.
+ */
+export function validateModelSettingsUpdate(body, config) {
+  const payload = body && typeof body === 'object' ? body : null;
+  if (!payload) {
+    return { ok: false, error: '请求体必须是 JSON 对象' };
+  }
+
+  const normalized = normalizeProvidersConfig(config);
+  const result = {};
+
+  if (payload.activeSubscription !== undefined) {
+    const subId = String(payload.activeSubscription || '').trim();
+    const candidate = normalized.providers[subId];
+    if (!candidate || candidate.isFreePool) {
+      return { ok: false, error: `不支持的主力订阅提供商: ${subId}` };
+    }
+    result.activeSubscription = subId;
+  }
+
+  if (payload.freellmapi !== undefined) {
+    const fl = payload.freellmapi;
+    if (!fl || typeof fl !== 'object') {
+      return { ok: false, error: 'freellmapi 配置格式无效' };
+    }
+    const nextFl = {};
+    if (fl.enabled !== undefined) {
+      nextFl.enabled = Boolean(fl.enabled);
+    }
+    if (fl.baseUrl !== undefined) {
+      const url = String(fl.baseUrl || '').trim();
+      if (!isLoopbackHttpUrl(url)) {
+        return { ok: false, error: 'FreeLLMAPI 地址仅允许本机回环地址 (127.0.0.1 / localhost / ::1)' };
+      }
+      nextFl.baseUrl = url;
+    }
+    if (fl.model !== undefined) {
+      const model = String(fl.model || '').trim();
+      if (!model || model.length > 120) {
+        return { ok: false, error: 'FreeLLMAPI 模型名不能为空且不能超过 120 字符' };
+      }
+      nextFl.model = model;
+    }
+    if (fl.clearApiKey === true) {
+      nextFl.clearApiKey = true;
+    } else if (fl.apiKey !== undefined) {
+      const apiKey = String(fl.apiKey || '').trim();
+      if (apiKey.length > 512) {
+        return { ok: false, error: 'API Key 长度超出限制' };
+      }
+      if (apiKey) {
+        nextFl.apiKey = apiKey;
+      }
+    }
+    result.freellmapi = nextFl;
+  }
+
+  if (payload.roleRouting !== undefined) {
+    const rr = payload.roleRouting;
+    if (!rr || typeof rr !== 'object' || Array.isArray(rr)) {
+      return { ok: false, error: 'roleRouting 配置格式无效' };
+    }
+    const validRoles = new Set(Object.keys(DEFAULT_ROLE_ROUTING));
+    const nextRouting = {};
+    for (const [role, target] of Object.entries(rr)) {
+      if (!validRoles.has(role)) {
+        return { ok: false, error: `未知路由角色: ${role}` };
+      }
+      const targetStr = String(target || '').trim();
+      if (targetStr !== 'subscription' && !normalized.providers[targetStr]) {
+        return { ok: false, error: `角色 "${role}" 指定了无效提供商 "${targetStr}"` };
+      }
+      nextRouting[role] = targetStr;
+    }
+    result.roleRouting = nextRouting;
+  }
+
+  return { ok: true, value: result };
 }
 
 function execAsync(bin, args = [], { cwd = process.cwd(), timeoutMs = 20000 } = {}) {
@@ -428,9 +517,15 @@ export function createDashboardServer({
 
     const loader = (async () => {
       const config = loadConfig();
-      const [scheduler, repoResults] = await Promise.all([
+      const norm = normalizeProvidersConfig(config);
+      const flCfg = norm.providers.freellmapi || {};
+      const flKey = resolveProviderApiKey(flCfg);
+      const [scheduler, repoResults, freeLlmApiHealth] = await Promise.all([
         queryWindowsScheduledTask(),
         mapConcurrent(config.repos || [], 5, collectRepoSnapshot),
+        isLoopbackHttpUrl(flCfg.baseUrl || '')
+          ? probeOpenAiEndpoint({ baseUrl: flCfg.baseUrl, apiKey: flKey, timeoutMs: 1200 })
+          : Promise.resolve({ reachable: false, serverUp: false, authOk: false, modelCount: 0, error: 'Invalid URL' }),
       ]);
 
       const allCards = [];
@@ -465,6 +560,8 @@ export function createDashboardServer({
         workerLock: readWorkerLockStatus(lockPath),
         recentRuns: parseRecentLogs(logsDir, 30),
         ideas: loadIdeasStore(ideasPath),
+        modelRouting: sanitizeModelRoutingForUi(config),
+        freeLlmApiHealth,
         repos,
         kanban: groupKanbanItems(allCards),
         dependabotPrs: dependabotPrs.sort(
@@ -567,7 +664,12 @@ export function createDashboardServer({
         return;
       }
 
-      if (req.method === 'POST' && (pathname.startsWith('/api/actions/') || pathname.startsWith('/api/ideas'))) {
+      if (
+        req.method === 'POST' &&
+        (pathname.startsWith('/api/actions/') ||
+          pathname.startsWith('/api/ideas') ||
+          pathname.startsWith('/api/settings/'))
+      ) {
         if (!isLoopbackHost(req.headers.host) || !isLoopbackOrigin(req.headers.origin)) {
           sendJson(res, 403, { error: 'Forbidden non-loopback request' });
           return;
@@ -575,6 +677,82 @@ export function createDashboardServer({
         const providedToken = String(req.headers['x-dashboard-token'] || '');
         if (!providedToken || providedToken !== csrfToken) {
           sendJson(res, 403, { error: 'Missing or invalid X-Dashboard-Token' });
+          return;
+        }
+
+        if (pathname === '/api/settings/models') {
+          const body = await readJsonBody(req);
+          const config = loadConfig();
+          const check = validateModelSettingsUpdate(body, config);
+          if (!check.ok) {
+            sendJson(res, 400, { error: check.error });
+            return;
+          }
+
+          if (check.value.activeSubscription !== undefined) {
+            config.activeSubscription = check.value.activeSubscription;
+          }
+          if (check.value.freellmapi) {
+            const norm = normalizeProvidersConfig(config);
+            config.providers = config.providers && typeof config.providers === 'object' ? config.providers : {};
+            const currentFl = {
+              driver: 'openai-http',
+              label: 'FreeLLMAPI 免费池',
+              baseUrl: norm.providers.freellmapi.baseUrl,
+              apiKeyEnv: norm.providers.freellmapi.apiKeyEnv || 'FREELLMAPI_KEY',
+              model: norm.providers.freellmapi.model,
+              enabled: norm.providers.freellmapi.enabled,
+              isFreePool: true,
+              ...(config.providers.freellmapi || {}),
+            };
+            const { clearApiKey, apiKey, ...restFl } = check.value.freellmapi;
+            Object.assign(currentFl, restFl);
+            if (clearApiKey) {
+              delete currentFl.apiKey;
+            } else if (apiKey) {
+              currentFl.apiKey = apiKey;
+            }
+            config.providers.freellmapi = currentFl;
+          }
+          if (check.value.roleRouting) {
+            config.roleRouting = { ...(config.roleRouting || {}), ...check.value.roleRouting };
+          }
+
+          fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+          overviewCache.ts = 0;
+
+          const updatedNorm = normalizeProvidersConfig(config);
+          const flCfg = updatedNorm.providers.freellmapi || {};
+          const freeLlmApiHealth = await probeOpenAiEndpoint({
+            baseUrl: flCfg.baseUrl || 'http://127.0.0.1:31415/v1',
+            apiKey: resolveProviderApiKey(flCfg),
+            timeoutMs: 1800,
+          });
+          sendJson(res, 200, {
+            ok: true,
+            modelRouting: sanitizeModelRoutingForUi(config),
+            freeLlmApiHealth,
+          });
+          return;
+        }
+
+        if (pathname === '/api/settings/test-freellmapi') {
+          const body = await readJsonBody(req);
+          const config = loadConfig();
+          const norm = normalizeProvidersConfig(config);
+          const savedFl = norm.providers.freellmapi || {};
+          const targetUrl = String(body?.baseUrl || savedFl.baseUrl || 'http://127.0.0.1:31415/v1').trim();
+          if (!isLoopbackHttpUrl(targetUrl)) {
+            sendJson(res, 400, { error: 'FreeLLMAPI 地址仅允许本机回环地址 (127.0.0.1 / localhost / ::1)' });
+            return;
+          }
+          const effectiveKey = String(body?.apiKey || '').trim() || resolveProviderApiKey(savedFl);
+          const probe = await probeOpenAiEndpoint({
+            baseUrl: targetUrl,
+            apiKey: effectiveKey,
+            timeoutMs: 3000,
+          });
+          sendJson(res, 200, { ok: true, probe });
           return;
         }
 
@@ -613,6 +791,7 @@ export function createDashboardServer({
             codeReviewSummary: null,
             questionsForUser: [],
             blockedReason: null,
+            modelTrace: {},
             timeline: [],
           };
           upsertIdeaRecord(ideasPath, ideaRecord);

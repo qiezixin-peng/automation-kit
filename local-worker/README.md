@@ -75,8 +75,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\local-worker\register-sche
 
 如果你后续在 T3 Code 开启了 **T3 Connect**（外网回调），可在仓库 **Settings -> Webhooks** 配置事件 `Issues` (`labeled`) 指向 T3 Webhook，过滤条件为 `body.action == "labeled"` 与 `body.sender.login == "<你的账号>"`，即可把 10 分钟巡检升级为几秒内唤醒。
 
-## 配置文件说明
+## 配置文件与多模型分层路由说明
 
 - `local-worker/repos.example.json`：示例模板（已入库）。
-- `local-worker/repos.local.json`：本机私有配置（已加入 `.gitignore`，包含本机真实路径与工具位置，**不会提交到公开仓库**）。
+- `local-worker/repos.local.json`：本机私有配置（已加入 `.gitignore`，包含本机真实路径、工具位置与密钥，**不会提交到公开仓库**）。
 - 运行日志与防重入锁位于 `local-worker/.state/`（保留 14 天 JSONL 日志），临时 worktree 位于 `local-worker/.worktrees/`（均已 `.gitignore`）。
+
+### 当月主力订阅热切换 + FreeLLMAPI 免费池分流
+
+系统通过 `agent-runner.mjs` 将不同任务智能分流给两个逻辑槽位（可在总控台「🧠 模型分层路由与主力订阅切换」面板直接调整，或编辑 `repos.local.json`）：
+
+1. **`subscription`（当月主力订阅，负责关键环节）**：
+   - `activeSubscription` 支持在 `antigravity`（`agy`）、`codex`（`codex exec`）、`grok`（`opencode run`）、`claude`（Claude Code CLI）之间按月一行切换。
+   - **默认绑定关键角色**：`spec_reviewer`（AI 2 架构方案拍板）、`developer`（AI 3 核心实现与 AEG 自愈）、`code_review_high`（AI 4 高危 L3–L4 / 非 AEG 终审）、`issue_plan_critical`（P0/P1 核心设计）。
+2. **`freellmapi`（本机 FreeLLMAPI Windows 桌面版免费池，负责外围环节）**：
+   - 支持安装 [FreeLLMAPI Windows 桌面版](https://github.com/tashfeenahmed/freellmapi/releases/latest)（默认监听 `http://127.0.0.1:31415/v1`，限本机回环地址）。
+   - **默认分流非关键角色**：`idea_refiner`（AI 1 模糊想法初稿）、`code_review_low`（AI 4 常规 L0–L2 异构交叉审查）、`issue_plan_p2`（P2 普通调研）、`ops_triage`（巡检告警初诊）。
+   - 若某仓库涉密不希望送往免费池，可为该仓库单独设置 `"allowFreePool": false`；同时当 `freellmapi` 已启用但网络/额度出错时，系统只会在对应任务报受阻，绝不跨订阅静默偷跑额度。

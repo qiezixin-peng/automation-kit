@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +14,7 @@ import {
   validateActionRequest,
   validateIdeaReply,
   validateIdeaSubmission,
+  validateModelSettingsUpdate,
 } from '../dashboard-server.mjs';
 
 test('isDependabotAuthor matches dependabot logins', () => {
@@ -154,4 +156,107 @@ test('validateIdeaSubmission and validateIdeaReply sanitize inputs against confi
   assert.equal(validateIdeaSubmission({ idea: '' }, cfg).ok, false);
   assert.equal(validateIdeaReply({ reply: '选方案 A' }).ok, true);
   assert.equal(validateIdeaReply({ reply: '' }).ok, false);
+});
+
+test('validateModelSettingsUpdate and /api/settings/* enforce CSRF, SSRF protection, masked secrets, and live probe', async () => {
+  const baseCfg = {
+    allowedActor: 'qiezixin-peng',
+    project: { enabled: true, owner: 'qiezixin-peng', number: 1 },
+    repos: [],
+  };
+  assert.equal(validateModelSettingsUpdate({ activeSubscription: 'codex' }, baseCfg).ok, true);
+  assert.equal(validateModelSettingsUpdate({ activeSubscription: 'freellmapi' }, baseCfg).ok, false);
+  assert.equal(
+    validateModelSettingsUpdate({ freellmapi: { baseUrl: 'http://192.168.1.99:31415/v1' } }, baseCfg).ok,
+    false,
+  );
+
+  const mockGateway = http.createServer((req, res) => {
+    if (req.url === '/v1/models') {
+      if (req.headers.authorization !== 'Bearer freellmapi-live-key-8899') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'auto:smart' }, { id: 'groq/llama-3.3-70b' }] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockGateway.listen(0, '127.0.0.1', resolve));
+  const gwPort = mockGateway.address().port;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dash-models-'));
+  const cfgPath = path.join(tmp, 'repos.json');
+  fs.writeFileSync(cfgPath, JSON.stringify(baseCfg, null, 2), 'utf8');
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const uiPath = path.join(testDir, '..', 'dashboard-ui.html');
+
+  const { server, csrfToken, buildOverview } = createDashboardServer({
+    configPath: cfgPath,
+    uiHtmlPath: uiPath,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const srvPort = server.address().port;
+  const srvUrl = `http://127.0.0.1:${srvPort}`;
+
+  try {
+    const noTokenRes = await fetch(`${srvUrl}/api/settings/models`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ activeSubscription: 'codex' }),
+    });
+    assert.equal(noTokenRes.status, 403);
+
+    const ssrfRes = await fetch(`${srvUrl}/api/settings/models`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Dashboard-Token': csrfToken },
+      body: JSON.stringify({ freellmapi: { baseUrl: 'https://evil.example.com/v1' } }),
+    });
+    assert.equal(ssrfRes.status, 400);
+
+    const updateRes = await fetch(`${srvUrl}/api/settings/models`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Dashboard-Token': csrfToken },
+      body: JSON.stringify({
+        activeSubscription: 'codex',
+        freellmapi: {
+          baseUrl: `http://127.0.0.1:${gwPort}/v1`,
+          apiKey: 'freellmapi-live-key-8899',
+          model: 'auto:smart',
+          enabled: true,
+        },
+      }),
+    });
+    assert.equal(updateRes.status, 200);
+    const updateBody = await updateRes.json();
+    assert.equal(updateBody.modelRouting.activeSubscription, 'codex');
+    assert.equal(updateBody.modelRouting.providers.freellmapi.apiKey, undefined);
+    assert.equal(updateBody.modelRouting.providers.freellmapi.hasApiKey, true);
+    assert.equal(updateBody.modelRouting.resolvedRoles.developer.providerId, 'codex');
+    assert.equal(updateBody.modelRouting.resolvedRoles.idea_refiner.providerId, 'freellmapi');
+    assert.equal(updateBody.freeLlmApiHealth.reachable, true);
+    assert.equal(updateBody.freeLlmApiHealth.modelCount, 2);
+
+    const overview = await buildOverview(true);
+    assert.equal(overview.modelRouting.activeSubscription, 'codex');
+    assert.equal(overview.modelRouting.providers.freellmapi.apiKey, undefined);
+
+    const testSavedKeyRes = await fetch(`${srvUrl}/api/settings/test-freellmapi`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Dashboard-Token': csrfToken },
+      body: JSON.stringify({}),
+    });
+    assert.equal(testSavedKeyRes.status, 200);
+    const testSavedKeyBody = await testSavedKeyRes.json();
+    assert.equal(testSavedKeyBody.probe.reachable, true);
+    assert.equal(testSavedKeyBody.probe.modelCount, 2);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => mockGateway.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
