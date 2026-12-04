@@ -255,6 +255,21 @@ test('runAutopilotOnce converts Draft for issue-enabled repo, keeps Draft for ha
     const savedState = JSON.parse(fs.readFileSync(path.join(tmp, '.state', 'autopilot-state.json'), 'utf8'));
     assert.equal(savedState.items.IT_CONVERT.stage, 'pr_ready');
     assert.equal(savedState.items.IT_ART.stage, 'pr_ready');
+
+    const now = new Date();
+    const stamp = [
+      now.getFullYear(),
+      String(now.getMonth() + 1).padStart(2, '0'),
+      String(now.getDate()).padStart(2, '0'),
+    ].join('');
+    const logLines = fs
+      .readFileSync(path.join(tmp, '.state', 'logs', `autopilot-${stamp}.jsonl`), 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line));
+    assert.equal(logLines.length, 1);
+    assert.equal(logLines[0].status, 'completed');
+    assert.equal(logLines[0].processedCount, 2);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

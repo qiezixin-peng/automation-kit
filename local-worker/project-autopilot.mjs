@@ -43,6 +43,35 @@ export function sha256Text(text) {
   return crypto.createHash('sha256').update(String(text || '').replace(/\r\n/g, '\n'), 'utf8').digest('hex');
 }
 
+/**
+ * Append a compact JSONL tick summary under .state/logs/autopilot-YYYYMMDD.jsonl and prune logs older than 14 days.
+ */
+export function appendAutopilotLog(logsDir, entry) {
+  try {
+    fs.mkdirSync(logsDir, { recursive: true });
+    const now = new Date();
+    const stamp = [
+      now.getFullYear(),
+      String(now.getMonth() + 1).padStart(2, '0'),
+      String(now.getDate()).padStart(2, '0'),
+    ].join('');
+    const logFile = path.join(logsDir, `autopilot-${stamp}.jsonl`);
+    fs.appendFileSync(logFile, `${JSON.stringify(entry)}\n`, 'utf8');
+
+    const cutoffMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
+    for (const name of fs.readdirSync(logsDir)) {
+      if (!/^autopilot-\d{8}\.jsonl$/.test(name)) continue;
+      const p = path.join(logsDir, name);
+      const stat = fs.lstatSync(p);
+      if (!stat.isSymbolicLink() && stat.mtimeMs < cutoffMs) {
+        fs.rmSync(p, { force: true });
+      }
+    }
+  } catch {
+    // Logging must never interrupt or fail an autopilot tick.
+  }
+}
+
 export function hashDraftCard(title, body) {
   return sha256Text(`${String(title || '').trim()}\n---\n${String(body || '').replace(/\r\n/g, '\n').trimEnd()}`);
 }
@@ -398,11 +427,22 @@ export async function runAutopilotOnce(
   const lockPath = path.join(stateDir, 'worker.lock');
   const autopilotStatePath = path.join(stateDir, 'autopilot-state.json');
   const ideaStorePath = path.join(stateDir, 'ideas.json');
+  const startedAtMs = Date.now();
 
   try {
     acquireLock(lockPath);
   } catch (err) {
     if (/already running|lock/i.test(String(err?.message || ''))) {
+      if (!dryRun) {
+        appendAutopilotLog(dirs.logs, {
+          ts: new Date().toISOString(),
+          status: 'locked',
+          dryRun: false,
+          durationMs: Date.now() - startedAtMs,
+          message: String(err.message || '').slice(0, 300),
+          processedCount: 0,
+        });
+      }
       return { ok: true, status: 'locked', message: err.message, processed: [] };
     }
     throw err;
@@ -414,11 +454,13 @@ export async function runAutopilotOnce(
     const fullConfig = { ...config, repos: discoveredRepos };
 
     let syncSummary = null;
+    let syncWarning = null;
     if (!skipSync && !dryRun) {
       try {
         syncSummary = await syncProjectFn(fullConfig, { setupBoard: false });
       } catch (syncErr) {
-        console.warn(`[project-autopilot] Board sync warning: ${syncErr?.message || syncErr}`);
+        syncWarning = String(syncErr?.message || syncErr).slice(0, 500);
+        console.warn(`[project-autopilot] Board sync warning: ${syncWarning}`);
       }
     }
 
@@ -437,7 +479,7 @@ export async function runAutopilotOnce(
 
     const selectedQueue = [...resumes, ...todos].slice(0, Math.max(1, maxItems));
     if (dryRun) {
-      return {
+      const dryResult = {
         ok: true,
         status: 'dry_run',
         totalRepos: discoveredRepos.length,
@@ -452,6 +494,20 @@ export async function runAutopilotOnce(
           title: q.item.title,
         })),
       };
+      appendAutopilotLog(dirs.logs, {
+        ts: new Date().toISOString(),
+        status: 'dry_run',
+        dryRun: true,
+        durationMs: Date.now() - startedAtMs,
+        totalRepos: discoveredRepos.length,
+        syncWarning: null,
+        syncSummary: null,
+        resumesFound: resumes.length,
+        todosFound: todos.length,
+        processedCount: 0,
+        processed: [],
+      });
+      return dryResult;
     }
 
     const processed = [];
@@ -692,15 +748,40 @@ export async function runAutopilotOnce(
       }
     }
 
-    return {
+    const result = {
       ok: true,
       status: 'completed',
       totalRepos: discoveredRepos.length,
+      syncWarning,
       syncSummary,
       resumesFound: resumes.length,
       todosFound: todos.length,
       processed,
     };
+    appendAutopilotLog(dirs.logs, {
+      ts: new Date().toISOString(),
+      status: 'completed',
+      dryRun: false,
+      durationMs: Date.now() - startedAtMs,
+      totalRepos: discoveredRepos.length,
+      syncWarning,
+      syncSummary,
+      resumesFound: resumes.length,
+      todosFound: todos.length,
+      processedCount: processed.length,
+      processed,
+    });
+    return result;
+  } catch (fatalErr) {
+    appendAutopilotLog(dirs.logs, {
+      ts: new Date().toISOString(),
+      status: 'error',
+      dryRun: Boolean(dryRun),
+      durationMs: Date.now() - startedAtMs,
+      error: String(fatalErr?.message || fatalErr).slice(0, 500),
+      processedCount: 0,
+    });
+    throw fatalErr;
   } finally {
     releaseLock(lockPath);
   }

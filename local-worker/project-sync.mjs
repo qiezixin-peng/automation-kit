@@ -611,7 +611,7 @@ export function archiveProjectItem({ projectMeta, itemId, runGraphqlFn = runGrap
   runGraphqlFn(
     `mutation($input: ArchiveProjectV2ItemInput!) {
       archiveProjectV2Item(input: $input) {
-        projectV2Item { id }
+        item { id }
       }
     }`,
     {
@@ -632,7 +632,7 @@ export function unarchiveProjectItem({ projectMeta, itemId, runGraphqlFn = runGr
   runGraphqlFn(
     `mutation($input: UnarchiveProjectV2ItemInput!) {
       unarchiveProjectV2Item(input: $input) {
-        projectV2Item { id }
+        item { id }
       }
     }`,
     {

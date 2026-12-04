@@ -13,6 +13,7 @@ import {
   runGraphql,
   shouldSyncPrToBoard,
   syncItemToProject,
+  unarchiveProjectItem,
   updateProjectDraftIssue,
 } from '../project-sync.mjs';
 
@@ -143,6 +144,10 @@ test('loadProjectMetadata parses DraftIssue/Issue/PR items and GraphQL Draft/Con
         },
       };
     }
+    if (query.includes('archiveProjectV2Item') || query.includes('unarchiveProjectV2Item')) {
+      assert.equal(query.includes('item { id }'), true);
+      assert.equal(query.includes('projectV2Item'), false);
+    }
     return { ok: true };
   };
 
@@ -203,6 +208,7 @@ test('loadProjectMetadata parses DraftIssue/Issue/PR items and GraphQL Draft/Con
   assert.equal(conv.issueId, 'IS_101');
 
   assert.equal(archiveProjectItem({ projectMeta: meta, itemId: 'IT_DRAFT', runGraphqlFn: mockGraphql }), true);
+  assert.equal(unarchiveProjectItem({ projectMeta: meta, itemId: 'IT_DRAFT', runGraphqlFn: mockGraphql }), true);
 });
 
 test('runGraphql retries transient TCP/proxy failures once or more and succeeds', () => {
