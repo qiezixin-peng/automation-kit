@@ -39,11 +39,12 @@ const DRAFT_STATUS_MARKER = '<!-- autopilot-status -->';
 const AUTOPILOT_BOT_MARKER = '<!-- autopilot-bot -->';
 const SYNC_BRANCH_CARD_RE = /<!--\s*sync-branch:/;
 const T3_THREAD_CARD_RE = /<!--\s*t3-thread:/;
-const OPT_OUT_LABELS = new Set(['no-ai', 'manual-only', 'status:triage']);
+const OPT_OUT_LABELS = new Set(['no-ai', 'manual-only', 'status:triage', 'scout:proposal']);
 const OPT_OUT_OR_ACTIVE_LABELS = new Set([
   'no-ai',
   'manual-only',
   'status:triage',
+  'scout:proposal',
   'status:in-progress',
   'status:waiting-review',
   'status:blocked',

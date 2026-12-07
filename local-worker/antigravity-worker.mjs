@@ -680,9 +680,13 @@ export function bootstrapWorktree(repoCfg, wtPath, bootstrapState = { createdJun
   if (!Array.isArray(bootstrapState.createdJunctions)) bootstrapState.createdJunctions = [];
   if (bootstrapState.createdVenvDir === undefined) bootstrapState.createdVenvDir = null;
   const createdJunctions = bootstrapState.createdJunctions;
+  const depRoot =
+    repoCfg?.dependencySourcePath && fs.existsSync(repoCfg.dependencySourcePath)
+      ? repoCfg.dependencySourcePath
+      : repoCfg.localPath;
 
   if (strategy === 'python-venv-overlay') {
-    const mainVenv = path.join(repoCfg.localPath, '.venv');
+    const mainVenv = path.join(depRoot, '.venv');
     const mainPy = path.join(mainVenv, 'Scripts', 'python.exe');
     const wtVenv = path.join(wtPath, '.venv');
     if (fs.existsSync(mainPy)) {
@@ -710,15 +714,17 @@ export function bootstrapWorktree(repoCfg, wtPath, bootstrapState = { createdJun
     runCommand('uv', uvArgs, { cwd: wtPath, timeoutMs: 300000 });
     bootstrapState.createdVenvDir = path.join(wtPath, '.venv');
   } else if (strategy === 'node-junction') {
-    const mainNm = path.join(repoCfg.localPath, 'node_modules');
+    const mainNm = path.join(depRoot, 'node_modules');
     const wtNm = path.join(wtPath, 'node_modules');
     if (fs.existsSync(mainNm)) {
       createJunction(wtNm, mainNm, createdJunctions);
-    } else {
+    } else if (fs.existsSync(path.join(wtPath, 'package-lock.json'))) {
       runCommand('npm.cmd', ['ci'], { cwd: wtPath, timeoutMs: 300000 });
+    } else if (fs.existsSync(path.join(wtPath, 'package.json'))) {
+      runCommand('npm.cmd', ['install', '--no-audit', '--no-fund'], { cwd: wtPath, timeoutMs: 300000 });
     }
   } else if (strategy === 'durable-pi-apps') {
-    const appsDir = path.join(repoCfg.localPath, 'apps');
+    const appsDir = path.join(depRoot, 'apps');
     if (fs.existsSync(appsDir)) {
       for (const entry of fs.readdirSync(appsDir, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;

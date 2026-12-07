@@ -2102,12 +2102,13 @@ export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, 
       upsertIdeaRecord(ideaStorePath, ideaRecord);
       try {
         const { managedReposDir } = normalizeAutoDiscoverConfig(config, __dirname);
+        const dependencySourcePath = repoCfg.dependencySourcePath || repoCfg.localPath || '';
         const clonedPath = ensureLocalRepoClone(repoCfg, { managedReposDir });
         if (clonedPath !== repoCfg.localPath) {
           pushTimeline(ideaStorePath, ideaRecord, '工作区准备', 'done', `已就绪隔离开发克隆 (${clonedPath})`);
         }
-        repoCfg = { ...repoCfg, localPath: clonedPath };
-        ideaRecord.repoMeta = { ...(ideaRecord.repoMeta || {}), localPath: clonedPath };
+        repoCfg = { ...repoCfg, dependencySourcePath, localPath: clonedPath };
+        ideaRecord.repoMeta = { ...(ideaRecord.repoMeta || {}), dependencySourcePath, localPath: clonedPath };
       } catch (cloneErr) {
         blockIdea({
           config,

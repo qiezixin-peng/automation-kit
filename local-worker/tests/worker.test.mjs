@@ -7,8 +7,10 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   acquireLock,
+  bootstrapWorktree,
   buildPromptBrief,
   buildWorktreeSlug,
+  cleanupBootstrapArtifacts,
   isProtectedBranchName,
   isSafeTargetBranchName,
   isSensitivePath,
@@ -268,4 +270,30 @@ test('redactSecrets, expanded SENSITIVE_NAME_RE, and strict branch ref sanitizat
   assert.equal(isSafeTargetBranchName('ai/foo.lock', 'main'), false);
   assert.equal(isSafeTargetBranchName('ai/issue@{1}', 'main'), false);
   assert.equal(isSafeTargetBranchName('ai/issue-6', 'main'), true);
+});
+
+test('bootstrapWorktree links node_modules from dependencySourcePath when localPath is an isolated clone', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-depsrc-'));
+  const depSrc = path.join(tmpRoot, 'original-local');
+  const isoClone = path.join(tmpRoot, 'isolated-clone');
+  const wtPath = path.join(tmpRoot, 'wt');
+  fs.mkdirSync(path.join(depSrc, 'node_modules', 'demo-pkg'), { recursive: true });
+  fs.writeFileSync(path.join(depSrc, 'node_modules', 'demo-pkg', 'index.js'), 'module.exports = 1;\n', 'utf8');
+  fs.mkdirSync(isoClone, { recursive: true });
+  fs.mkdirSync(wtPath, { recursive: true });
+
+  const bootstrapState = { createdJunctions: [], createdVenvDir: null };
+  try {
+    bootstrapWorktree(
+      { repo: 'qiezixin-peng/demo', bootstrap: 'node-junction', localPath: isoClone, dependencySourcePath: depSrc },
+      wtPath,
+      bootstrapState,
+    );
+    assert.equal(fs.existsSync(path.join(wtPath, 'node_modules', 'demo-pkg', 'index.js')), true);
+    assert.equal(bootstrapState.createdJunctions.length, 1);
+    cleanupBootstrapArtifacts(wtPath, bootstrapState);
+    assert.equal(fs.existsSync(path.join(wtPath, 'node_modules')), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

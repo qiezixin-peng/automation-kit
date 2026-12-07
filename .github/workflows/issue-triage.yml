@@ -64,7 +64,9 @@ jobs:
             const labelNames = new Set(currentLabels.map((l) => l.name));
 
             const hasStatusLabel = Array.from(labelNames).some((name) => name.startsWith('status:'));
-            if (!hasStatusLabel) {
+            const needsTriageLabel =
+              repo.toLowerCase() === 'ops-hub' || labelNames.has('type:ops') || labelNames.has('scout:proposal');
+            if (!hasStatusLabel && !labelNames.has('ai:scout') && needsTriageLabel) {
               try {
                 await github.rest.issues.addLabels({
                   owner,

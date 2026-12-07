@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 import {
   DEFAULT_HANDOFF_IDLE_MS,
@@ -10,6 +11,7 @@ import {
   deriveT3CardStatus,
   deriveT3HandoffDecision,
   extractRepoForT3Thread,
+  inspectLocalWorkspaceGitState,
   isHandoffReadyT3Card,
   parseT3HandoffMeta,
   selectSyncableT3Threads,
@@ -388,6 +390,90 @@ test('cross-device T3 handoff decision, secret redaction, 20m grace, unpushed bl
     const activeDev = loadActiveDevRepos(path.join(tmp, 'active-dev-repos.json'));
     assert.ok(activeDev.repos['qiezixin-peng/new-cli']);
     assert.ok(activeDev.repos['qiezixin-peng/omnisearch']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('inspectLocalWorkspaceGitState detects real dirty files and unpushed commits and forces Blocked in local T3 sync', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't3-gitstate-'));
+  const bareDir = path.join(tmp, 'remote.git');
+  const localDir = path.join(tmp, 'local');
+  const git = (args, cwd = tmp) => {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  try {
+    git(['init', '--bare', bareDir]);
+    git(['clone', bareDir, localDir]);
+    git(['checkout', '-B', 'main'], localDir);
+    fs.writeFileSync(path.join(localDir, 'README.md'), 'init\n', 'utf8');
+    git(['add', '.'], localDir);
+    git(['-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-m', 'init'], localDir);
+    git(['push', '-u', 'origin', 'main'], localDir);
+
+    // Clean initially
+    const cleanState = inspectLocalWorkspaceGitState(localDir);
+    assert.equal(cleanState.ok, true);
+    assert.equal(cleanState.hasUnpushedLocalWork, false);
+    assert.equal(cleanState.branch, 'main');
+
+    // Local feature branch with unpushed commit -> detects unpushedCount > 0 even without upstream tracking
+    git(['checkout', '-b', 'feat/local-wip'], localDir);
+    fs.writeFileSync(path.join(localDir, 'feat.txt'), 'unpushed commit\n', 'utf8');
+    git(['add', '.'], localDir);
+    git(['-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-m', 'wip'], localDir);
+    const unpushedState = inspectLocalWorkspaceGitState(localDir);
+    assert.equal(unpushedState.ok, true);
+    assert.equal(unpushedState.branch, 'feat/local-wip');
+    assert.equal(unpushedState.unpushedCount, 1);
+    assert.equal(unpushedState.hasUnpushedLocalWork, true);
+
+    // syncT3ThreadsToProject sees real local git unpushed work even if assessment thought hasUnpushedLocalWork=false
+    const added = [];
+    const tNow = Date.parse('2026-12-07T09:30:00Z');
+    const mockOps = {
+      loadProjectMetadata: () => ({ id: 'PROJ_1', url: 'https://github.com/users/qiezixin-peng/projects/1', items: [], itemsByContentId: new Map() }),
+      addProjectDraftIssue: (args) => {
+        added.push(args);
+        return { itemId: 'IT_LOCAL', draftIssueId: 'DI_LOCAL' };
+      },
+      updateProjectDraftIssue: () => true,
+      archiveProjectItem: () => true,
+      unarchiveProjectItem: () => true,
+      syncItemToProject: () => 'IT_PR',
+    };
+
+    const syncRes = await syncT3ThreadsToProject({
+      config: { allowedActor: 'qiezixin-peng', project: { owner: 'qiezixin-peng', number: 1 } },
+      threads: [
+        { threadId: 'local-wip-1', projectId: 'p-local', title: '本地半成品任务', status: 'completed', latestRunId: 'r-wip-1', updatedAt: new Date(tNow - 30 * 60_000).toISOString() },
+      ],
+      projects: [
+        { id: 'p-local', title: 'demo', workspaceRoot: localDir, repositoryIdentity: { origin: { displayName: 'qiezixin-peng/demo' } } },
+      ],
+      discoveredRepos: [{ repo: 'qiezixin-peng/demo', shortName: 'demo', defaultBranch: 'main' }],
+      goalAssessments: {
+        'local-wip-1': {
+          goalSummary: '完成本地功能',
+          completedSummary: ['写了一半'],
+          remainingTasks: ['补完测试'],
+          goalCompleted: false,
+          hasUnpushedLocalWork: false,
+        },
+      },
+      handoffEnabledSince: '2026-12-07T08:00:00Z',
+      stateDir: path.join(tmp, 'state'),
+      projectOps: mockOps,
+      nowMs: tNow,
+      notifyFn: () => ({ notified: false }),
+    });
+    assert.equal(syncRes.handoffReadyCount, 0);
+    assert.equal(added.length, 1);
+    assert.equal(added[0].statusName, 'Blocked');
+    assert.match(added[0].body, /feat\/local-wip/);
+    assert.match(added[0].body, /t3-handoff:unpushed/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

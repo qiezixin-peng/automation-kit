@@ -403,6 +403,29 @@ test('T3 handoff-ready Draft cards are consumed on existing branch without dupli
       autopilotState: savedState,
     });
     assert.equal(sel2.todos.length, 0);
+
+    // Exploratory Issues labeled scout:proposal must remain skipped even if status:triage wasn't added
+    const proposalMeta = {
+      id: 'PROJ_1',
+      url: 'https://github.com/users/qiezixin-peng/projects/1',
+      items: [
+        {
+          id: 'IT_PROP',
+          itemType: 'ISSUE',
+          repo: 'qiezixin-peng/fanqie-collector',
+          number: 99,
+          state: 'OPEN',
+          authorLogin: 'qiezixin-peng',
+          currentStatus: 'Todo',
+          labels: ['scout:proposal'],
+          title: 'exploratory: rewrite config',
+          body: 'Option A vs B',
+        },
+      ],
+      itemsByContentId: new Map(),
+    };
+    const selProposal = selectActionableProjectItems(proposalMeta, { config: CONFIG, discoveredRepos: REPOS });
+    assert.equal(selProposal.todos.length, 0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

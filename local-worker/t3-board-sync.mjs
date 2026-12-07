@@ -15,7 +15,7 @@ import {
   updateProjectDraftIssue,
 } from './project-sync.mjs';
 import { discoverAllRepos, loadActiveDevRepos, saveActiveDevRepos } from './repo-discovery.mjs';
-import { ghJson, isSafeTargetBranchName, redactSecrets } from './antigravity-worker.mjs';
+import { ghJson, isSafeTargetBranchName, redactSecrets, runCommand } from './antigravity-worker.mjs';
 import { notifyIfBlocked } from './notifier.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -63,6 +63,68 @@ export function parseT3HandoffMeta(body) {
 export function isHandoffReadyT3Card(body) {
   const text = String(body || '');
   return text.includes(HANDOFF_READY_MARKER) && parseT3HandoffMeta(text) !== null;
+}
+
+/**
+ * Inspect local git workspace cleanliness and unpushed commits (read-only) so handoffs never collide with local WIP.
+ */
+export function inspectLocalWorkspaceGitState(workspaceRoot, runCommandFn = runCommand) {
+  const empty = { ok: false, dirty: false, branch: null, unpushedCount: 0, hasUnpushedLocalWork: false };
+  const root = String(workspaceRoot || '').trim();
+  if (!root || !fs.existsSync(path.join(root, '.git'))) return empty;
+
+  const stRes = runCommandFn('git', ['-C', root, 'status', '--porcelain'], { allowFailure: true, timeoutMs: 10000 });
+  if (!stRes.ok) return empty;
+  const dirty = Boolean(String(stRes.stdout || '').trim());
+
+  const brRes = runCommandFn('git', ['-C', root, 'rev-parse', '--abbrev-ref', 'HEAD'], { allowFailure: true, timeoutMs: 10000 });
+  const rawBr = String(brRes.stdout || '').trim();
+  const branch = brRes.ok && rawBr && rawBr !== 'HEAD' ? rawBr : null;
+
+  let unpushedCount = 0;
+  const upRes = runCommandFn('git', ['-C', root, 'rev-list', '--count', '@{u}..HEAD'], { allowFailure: true, timeoutMs: 10000 });
+  if (upRes.ok) {
+    unpushedCount = Number.parseInt(String(upRes.stdout || '0').trim(), 10) || 0;
+  } else {
+    for (const baseRef of ['origin/main', 'origin/master']) {
+      const hasBase = runCommandFn('git', ['-C', root, 'show-ref', '--verify', '--quiet', `refs/remotes/${baseRef}`], {
+        allowFailure: true,
+        timeoutMs: 5000,
+      }).ok;
+      if (!hasBase) continue;
+      const fallbackRes = runCommandFn('git', ['-C', root, 'rev-list', '--count', `${baseRef}..HEAD`], {
+        allowFailure: true,
+        timeoutMs: 10000,
+      });
+      if (fallbackRes.ok) {
+        unpushedCount = Number.parseInt(String(fallbackRes.stdout || '0').trim(), 10) || 0;
+        break;
+      }
+    }
+    if (unpushedCount === 0 && branch) {
+      const anyRemote = runCommandFn('git', ['-C', root, 'for-each-ref', '--count=1', 'refs/remotes/origin'], {
+        allowFailure: true,
+        timeoutMs: 5000,
+      });
+      if (anyRemote.ok && !String(anyRemote.stdout || '').trim()) {
+        const localCommits = runCommandFn('git', ['-C', root, 'rev-list', '--count', 'HEAD'], {
+          allowFailure: true,
+          timeoutMs: 5000,
+        });
+        if (localCommits.ok) {
+          unpushedCount = Number.parseInt(String(localCommits.stdout || '0').trim(), 10) || 0;
+        }
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    dirty,
+    branch,
+    unpushedCount,
+    hasUnpushedLocalWork: dirty || unpushedCount > 0,
+  };
 }
 
 /**
@@ -495,6 +557,7 @@ export async function syncT3ThreadsToProject({
   handoffEnabledSince = null,
   idleMs = DEFAULT_HANDOFF_IDLE_MS,
   notifyFn = notifyIfBlocked,
+  inspectLocalGitFn = inspectLocalWorkspaceGitState,
 } = {}) {
   const owner = config.project?.owner || config.allowedActor || 'qiezixin-peng';
   const number = Number(config.project?.number ?? 1);
@@ -562,11 +625,28 @@ export async function syncT3ThreadsToProject({
 
   for (const { thread, threadKey, matchedRepo, assessment, status } of syncList) {
     const repoCfg = matchedRepo ? reposBySlug.get(matchedRepo.toLowerCase()) : null;
+    const threadProject = thread.projectId
+      ? (thread.environmentId && projectsById.get(`${thread.environmentId}:${thread.projectId}`)) ||
+        projectsById.get(thread.projectId) ||
+        null
+      : null;
+    let effectiveAssessment = assessment;
+    if (!thread.environmentId && effectiveAssessment && effectiveAssessment.goalCompleted === false && threadProject?.workspaceRoot) {
+      const gitState = inspectLocalGitFn(threadProject.workspaceRoot);
+      if (gitState?.ok) {
+        effectiveAssessment = {
+          ...effectiveAssessment,
+          hasUnpushedLocalWork: Boolean(effectiveAssessment.hasUnpushedLocalWork || gitState.hasUnpushedLocalWork),
+          branchName: effectiveAssessment.branchName || gitState.branch || null,
+        };
+      }
+    }
+
     const autopilotHandled = autopilotByThreadKey.get(threadKey) || autopilotByThreadKey.get(thread.threadId) || null;
     const decision = deriveT3HandoffDecision({
       thread,
       matchedRepo,
-      assessment,
+      assessment: effectiveAssessment,
       handoffEnabledSinceMs,
       autopilotHandled,
       nowMs,
@@ -591,7 +671,7 @@ export async function syncT3ThreadsToProject({
       latestRunId: String(thread.latestRunId || thread.updatedAt || ''),
       updatedAt: thread.updatedAt || null,
       repo: matchedRepo || null,
-      assessment: assessment || null,
+      assessment: effectiveAssessment || null,
       lastMode: decision.mode,
     };
 
@@ -602,7 +682,7 @@ export async function syncT3ThreadsToProject({
       matchedRepo,
       repoCfg,
       projectsById,
-      assessment,
+      assessment: effectiveAssessment,
       decision,
       environmentsById,
       existingBody: existing?.body || '',

@@ -402,3 +402,79 @@ test('scoutRepository fails closed on live critic outage and routes exploratory 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('ensureIssueLabelsVerified creates missing ai:scout/scout:proposal labels via gh label create and strips status:triage for deterministic findings', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'scout-labels-'));
+  const dirs = { state: tmp, tmp: path.join(tmp, 'tmp'), worktrees: path.join(tmp, 'wt') };
+  const boardPath = path.join(tmp, 'model-leaderboard.json');
+  try {
+    saveLeaderboard(boardPath, {
+      updatedAt: new Date().toISOString(),
+      ttlMs: 86400000,
+      models: {
+        'nemotron-3-ultra-550b': { id: 'nemotron-3-ultra-550b', family: 'nemotron', specializations: ['coding'], benchmarkScore: 95, benchmarkedAt: new Date().toISOString() },
+        'qwen3.8-max': { id: 'qwen3.8-max', family: 'qwen', specializations: ['coding'], benchmarkScore: 92, benchmarkedAt: new Date().toISOString() },
+      },
+    });
+    const fetchStub = async (url) => {
+      if (url.endsWith('/models')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'nemotron-3-ultra-550b', available: true, execution_status: 'ready', context_window: 800000 },
+              { id: 'qwen3.8-max', available: true, execution_status: 'ready', context_window: 131072 },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  '```json\n{"findings":[{"category":"deterministic","title":"test: add coverage","problem":"p","evidence":"e"},{"category":"exploratory","title":"feat: explore","problem":"p2","evidence":"e2","optionA":"A","optionB":"B"}],"approvedFindings":[{"category":"deterministic","title":"test: add coverage","problem":"p","evidence":"e"},{"category":"exploratory","title":"feat: explore","problem":"p2","evidence":"e2","optionA":"A","optionB":"B"}]}\n```',
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+
+    const cmds = [];
+    const res = await scoutRepository({
+      config: TEST_CFG,
+      repoCfg: { repo: 'qiezixin-peng/OmniSearch', shortName: 'OmniSearch', defaultBranch: 'main', autonomyMode: 'sandbox', sandboxBranch: 'ai/dev', proactiveScout: true, canDevelop: true, canPush: true },
+      dirs,
+      dryRun: false,
+      force: true,
+      boardMeta: {
+        id: 'PROJ_1',
+        fieldsByName: new Map(),
+        itemsByContentId: new Map(),
+        runGraphqlFn: () => ({ addProjectV2ItemById: { item: { id: 'IT_91' } } }),
+      },
+      fetchFn: fetchStub,
+      ensureSandboxBranchFn: () => ({ ok: true, sandboxBranch: 'ai/dev', created: false }),
+      collectSignalsFn: () => ({ files: ['a.py'], recentLog: 'abc', todos: [], readmeExcerpt: 'x', failedWorkflows: [], baseBranch: 'ai/dev' }),
+      ghJsonFn: (args) => (args[1] === 'view' ? { number: 91, id: 'IS_91' } : []),
+      runCommandFn: (bin, args) => {
+        cmds.push([bin, ...args]);
+        return { ok: true, stdout: 'https://github.com/qiezixin-peng/OmniSearch/issues/91\n' };
+      },
+    });
+    assert.equal(res.createdCount, 2);
+    const labelCreates = cmds.filter((c) => c[0] === 'gh' && c[1] === 'label' && c[2] === 'create').map((c) => c[3]);
+    assert.ok(labelCreates.includes('ai:scout'));
+    assert.ok(labelCreates.includes('status:triage'));
+    assert.ok(labelCreates.includes('scout:proposal'));
+    assert.equal(
+      cmds.some((c) => c[0] === 'gh' && c[1] === 'issue' && c[2] === 'edit' && c.includes('--remove-label') && c.includes('status:triage')),
+      true,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

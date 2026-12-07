@@ -229,14 +229,27 @@ function buildIssueBodyForFinding(repoCfg, finding, sandboxBranch = null) {
   return redactSecrets(lines.filter(Boolean).join('\n'));
 }
 
-function ensureIssueLabelsVerified(repoSlug, issueNumber, labels = [], runCommandFn = runCommand) {
+const LABEL_METADATA = {
+  'status:triage': { color: 'E4E669', description: '待人工分诊确认' },
+  'ai:scout': { color: '0E8A16', description: 'AI 主动巡检发现的确定性工程改进' },
+  'scout:proposal': { color: 'D4C5F9', description: 'AI 主动巡检提出的探索性建议（需人工选择）' },
+};
+
+function ensureIssueLabelsVerified(
+  repoSlug,
+  issueNumber,
+  labels = [],
+  runCommandFn = runCommand,
+  { removeLabels = [] } = {},
+) {
   const results = {};
   if (!issueNumber || labels.length === 0) return results;
   for (const label of labels) {
-    if (label === 'status:triage') {
+    const meta = LABEL_METADATA[label];
+    if (meta) {
       runCommandFn(
         'gh',
-        ['label', 'create', 'status:triage', '--repo', repoSlug, '--color', 'E4E669', '--description', '待人工分诊确认', '--force'],
+        ['label', 'create', label, '--repo', repoSlug, '--color', meta.color, '--description', meta.description, '--force'],
         { allowFailure: true, timeoutMs: 15000 },
       );
     }
@@ -248,6 +261,16 @@ function ensureIssueLabelsVerified(repoSlug, issueNumber, labels = [], runComman
       results[label] = Boolean(res?.ok);
     } catch {
       results[label] = false;
+    }
+  }
+  for (const rem of removeLabels || []) {
+    try {
+      runCommandFn('gh', ['issue', 'edit', String(issueNumber), '--repo', repoSlug, '--remove-label', rem], {
+        allowFailure: true,
+        timeoutMs: 15000,
+      });
+    } catch {
+      // Non-fatal cleanup.
     }
   }
   return results;
@@ -504,7 +527,9 @@ export async function scoutRepository({
     }
 
     const labelsToAdd = finding.category === 'exploratory' ? ['status:triage', 'scout:proposal'] : ['ai:scout'];
-    const labelStatus = ensureIssueLabelsVerified(repoCfg.repo, issueNumber, labelsToAdd, runCommandFn);
+    const labelStatus = ensureIssueLabelsVerified(repoCfg.repo, issueNumber, labelsToAdd, runCommandFn, {
+      removeLabels: finding.category !== 'exploratory' ? ['status:triage'] : [],
+    });
     const canQueueAsTodo = finding.category !== 'exploratory' || labelStatus['status:triage'] === true;
 
     if (meta && issueNodeId) {
