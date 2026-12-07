@@ -16,6 +16,7 @@ import {
   parseAegSummary,
   parseAgyJsonOutput,
   parseCliArgs,
+  redactSecrets,
   releaseLock,
   setupWorktree,
   sortIssuesByPriority,
@@ -243,4 +244,28 @@ test('isProtectedBranchName, isSafeTargetBranchName, and setupWorktree block mai
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('redactSecrets, expanded SENSITIVE_NAME_RE, and strict branch ref sanitization guardrails', () => {
+  const dirty = 'auth ghp_abcdefghijklmnopqrstuvwxyz012345 and github_pat_1234567890abcdefghij and sk-proj-secret1234567890 plus Bearer tok_abc12345678';
+  const cleaned = redactSecrets(dirty);
+  assert.doesNotMatch(cleaned, /ghp_|github_pat_|sk-proj-|tok_abc/);
+  assert.match(cleaned, /\*\*\*REDACTED\*\*\*/);
+
+  assert.equal(isSensitivePath('local-worker/repos.local.json'), true);
+  assert.equal(isSensitivePath('.ssh/id_ed25519'), true);
+  assert.equal(isSensitivePath('.npmrc'), true);
+  assert.equal(isSensitivePath('.pypirc'), true);
+  assert.equal(isSensitivePath('config/my-secret.json'), true);
+  assert.equal(isSensitivePath('src/index.js'), false);
+
+  assert.equal(isSafeTargetBranchName('refs/heads/main', 'main'), false);
+  assert.equal(isSafeTargetBranchName('origin/main', 'main'), false);
+  assert.equal(isSafeTargetBranchName('HEAD', 'main'), false);
+  assert.equal(isSafeTargetBranchName('@', 'main'), false);
+  assert.equal(isSafeTargetBranchName('ai//double-slash', 'main'), false);
+  assert.equal(isSafeTargetBranchName('ai/.hidden', 'main'), false);
+  assert.equal(isSafeTargetBranchName('ai/foo.lock', 'main'), false);
+  assert.equal(isSafeTargetBranchName('ai/issue@{1}', 'main'), false);
+  assert.equal(isSafeTargetBranchName('ai/issue-6', 'main'), true);
 });

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { extractJsonFromText, isSafeTargetBranchName, runCommand } from './antigravity-worker.mjs';
+import { isSafeTargetBranchName, redactSecrets, runCommand } from './antigravity-worker.mjs';
 import {
   buildRepoContextSnapshot,
   isLoopbackHttpUrl,
@@ -12,10 +12,22 @@ import {
   resolveProviderApiKey,
 } from './agent-runner.mjs';
 import { buildBranchRouterBrief } from './branch-intelligence.mjs';
+import {
+  classifyModelFamily,
+  DEFAULT_MIN_SCORE_FLOOR,
+  extractStructuredVerdict,
+  loadLeaderboard,
+  recordModelOutcome,
+  runLiveMicroBenchmark,
+  selectStrictTopTierPanel,
+} from './model-ranker.mjs';
+
+export { classifyModelFamily, extractStructuredVerdict };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const DEFAULT_LEADERBOARD_PATH = path.join(__dirname, '.state', 'model-leaderboard.json');
 const ROTATABLE_HTTP_STATUS = new Set([408, 429, 500, 502, 503, 504]);
 const NON_ENGINEERING_MODEL_RE =
   /(?:^|[-_:/])(rp|heretic|stheno|magidonia|safeword|bloodmoon|behemoth|cydonia|skyfall|angelic|magnum|lotus|pythia|uncensored|0\.6b|0\.8b|1b|3b|4b|111m|70m)(?:$|[-_:/])|guard/i;
@@ -36,53 +48,7 @@ const PREFERRED_MODEL_TIERS = [
   'nemotron-3.5-super-vl',
   'nemotron-3-nano-omni-reasoning',
   'qwen3.6-27b',
-  'gpt-oss-20b',
-  'qwen3.5-9b',
 ];
-
-/**
- * Extract the final fenced JSON verdict block (or fallback JSON object) from an AI response.
- */
-export function extractStructuredVerdict(responseText) {
-  const text = String(responseText || '').trim();
-  if (!text) return null;
-
-  const fencedMatches = [...text.matchAll(/```(?:json)?\s*\r?\n([\s\S]*?)```/gi)];
-  for (let i = fencedMatches.length - 1; i >= 0; i -= 1) {
-    const candidate = fencedMatches[i][1].trim();
-    try {
-      const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed;
-      }
-    } catch {
-      // Try earlier fenced blocks.
-    }
-  }
-  const fallback = extractJsonFromText(text);
-  return fallback && typeof fallback === 'object' && !Array.isArray(fallback) ? fallback : null;
-}
-
-/**
- * Classify a FreeLLMAPI model identifier into a canonical architecture family so councils stay diverse.
- */
-export function classifyModelFamily(modelId) {
-  const s = String(modelId || '').trim().toLowerCase();
-  if (!s) return 'other';
-  if (s === 'fusion' || s.startsWith('fusion(')) return 'fusion';
-  if (s.startsWith('claude-')) return 'claude-slot';
-  if (s.includes('nemotron')) return 'nemotron';
-  if (s.includes('gpt-oss') || /^gpt[-_]/.test(s)) return 'gpt-oss';
-  if (s.includes('qwen')) return 'qwen';
-  if (s.includes('llama')) return 'llama';
-  if (s.includes('mistral') || s.includes('mixtral')) return 'mistral';
-  if (s.includes('deepseek')) return 'deepseek';
-  if (s.includes('glm')) return 'glm';
-  if (s.includes('kimi') || s.includes('moonshot')) return 'kimi';
-  if (s.includes('gemini')) return 'gemini';
-  if (s.includes('glyph')) return 'glyph';
-  return 'other';
-}
 
 /**
  * Return true only if a FreeLLMAPI model entry represents a ready, non-RP, engineering-capable model.
@@ -179,37 +145,78 @@ function getFreePoolEndpoint(config) {
 
 /**
  * Probe FreeLLMAPI `/models` to assemble a live multi-family council panel.
+ * In `strictTopTier` mode (default), enforces dynamic micro-benchmark qualification + circuit breaker gating.
  */
-export async function discoverLiveCouncilPanel(config, { fetchFn = fetch, timeoutMs = 4000, count = 4 } = {}) {
+export async function discoverLiveCouncilPanel(
+  config,
+  {
+    fetchFn = fetch,
+    timeoutMs = 4000,
+    count = 4,
+    stateDir = path.join(__dirname, '.state'),
+    specialization = null,
+    strictTopTier = true,
+    autoBenchmark = false,
+    minScoreFloor = DEFAULT_MIN_SCORE_FLOOR,
+    leaderboard = null,
+  } = {},
+) {
   const ep = getFreePoolEndpoint(config);
   if (!ep.ok) {
-    return { ok: false, members: [], fallbackModels: [], distinctFamilies: [], error: ep.error };
+    return { ok: false, members: [], fallbackModels: [], distinctFamilies: [], qualifiedCount: 0, error: ep.error };
   }
 
   try {
     const res = await fetchFn(`${ep.baseUrl}/models`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${ep.apiKey}` },
+      redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
       return {
-        ok: true,
+        ok: !strictTopTier,
         members: [],
-        fallbackModels: ['fusion', 'auto:smart', 'auto:balanced'],
+        fallbackModels: strictTopTier ? [] : ['fusion', 'auto:smart', 'auto:balanced'],
         distinctFamilies: [],
+        qualifiedCount: 0,
         error: `HTTP ${res.status}`,
       };
     }
     const json = await res.json();
-    const selection = selectDiverseCouncilModels(Array.isArray(json?.data) ? json.data : [], { count });
-    return { ok: true, ...selection, error: null };
+    const liveModels = Array.isArray(json?.data) ? json.data : [];
+
+    if (!strictTopTier) {
+      const selection = selectDiverseCouncilModels(liveModels, { count });
+      return { ok: true, strictTopTier: false, ...selection, error: null };
+    }
+
+    const leaderboardPath = path.join(stateDir, 'model-leaderboard.json');
+    let board = leaderboard || loadLeaderboard(leaderboardPath);
+    let selection = selectStrictTopTierPanel(liveModels, board, { count, specialization, minScoreFloor });
+
+    if (autoBenchmark && selection.needsBenchmarkIds.length > 0) {
+      await runLiveMicroBenchmark(config, { statePath: leaderboardPath, maxProbes: 4, fetchFn });
+      board = loadLeaderboard(leaderboardPath);
+      selection = selectStrictTopTierPanel(liveModels, board, { count, specialization, minScoreFloor });
+    }
+
+    if (selection.members.length === 0) {
+      return {
+        ok: false,
+        strictTopTier: true,
+        ...selection,
+        error: `当前没有通过最强一档门槛 (>= ${minScoreFloor} 分) 且未熔断的在线模型`,
+      };
+    }
+    return { ok: true, strictTopTier: true, ...selection, error: null };
   } catch (err) {
     return {
-      ok: true,
+      ok: !strictTopTier,
       members: [],
-      fallbackModels: ['fusion', 'auto:smart', 'auto:balanced'],
+      fallbackModels: strictTopTier ? [] : ['fusion', 'auto:smart', 'auto:balanced'],
       distinctFamilies: [],
+      qualifiedCount: 0,
       error: err?.message || String(err),
     };
   }
@@ -224,15 +231,24 @@ function extractChatContent(payload) {
   return '';
 }
 
-function buildRotationOrder(primaryModel, fallbackQueue = [], excludeModels = [], excludeFamilies = []) {
+function buildRotationOrder(
+  primaryModel,
+  fallbackQueue = [],
+  excludeModels = [],
+  excludeFamilies = [],
+  { strictTopTier = false } = {},
+) {
   const excluded = new Set((excludeModels || []).map((m) => String(m || '').trim()).filter(Boolean));
   const excludedFams = new Set((excludeFamilies || []).map((f) => String(f || '').trim().toLowerCase()).filter(Boolean));
   const seen = new Set();
   const list = [];
+  const isMetaRouter = (id) => {
+    const lower = String(id || '').toLowerCase();
+    return META_ROUTER_IDS.has(lower) || lower.startsWith('auto:');
+  };
   const isAllowed = (id) => {
     if (excluded.has(id)) return false;
-    const lower = id.toLowerCase();
-    if (META_ROUTER_IDS.has(lower) || lower.startsWith('auto:')) return true;
+    if (isMetaRouter(id)) return !strictTopTier;
     return !excludedFams.has(classifyModelFamily(id));
   };
   for (const m of [primaryModel, ...(fallbackQueue || [])]) {
@@ -243,13 +259,18 @@ function buildRotationOrder(primaryModel, fallbackQueue = [], excludeModels = []
       list.push(clean);
     }
   }
-  for (const m of ['fusion', 'auto:smart', 'auto:balanced']) {
-    if (!seen.has(m) && !excluded.has(m)) {
-      seen.add(m);
-      list.push(m);
+  if (!strictTopTier) {
+    for (const m of ['fusion', 'auto:smart', 'auto:balanced']) {
+      if (!seen.has(m) && !excluded.has(m)) {
+        seen.add(m);
+        list.push(m);
+      }
     }
   }
-  if (list.length === 0 && primaryModel) list.push(primaryModel);
+  const cleanPrimary = String(primaryModel || '').trim();
+  if (list.length === 0 && cleanPrimary && !excluded.has(cleanPrimary) && !excludedFams.has(classifyModelFamily(cleanPrimary)) && (!strictTopTier || !isMetaRouter(cleanPrimary))) {
+    list.push(cleanPrimary);
+  }
   return list;
 }
 
@@ -290,6 +311,8 @@ export async function callFreePoolJsonMember({
   temperature = 0.2,
   timeoutMs = 90000,
   maxCooldownWaitMs = MAX_COOLDOWN_WAIT_MS,
+  strictTopTier = false,
+  leaderboardPath = null,
   fetchFn = fetch,
   sleepFn = defaultSleepMs,
 }) {
@@ -298,9 +321,22 @@ export async function callFreePoolJsonMember({
     return { ok: false, modelRequested: model, routedVia: null, family: null, verdict: null, rawResponse: '', attempts: [], error: ep.error };
   }
 
-  const queue = buildRotationOrder(model || ep.defaultModel, fallbackQueue, excludeModels, excludeFamilies);
+  const effectiveBoardPath = leaderboardPath !== null ? leaderboardPath : fetchFn === fetch ? DEFAULT_LEADERBOARD_PATH : null;
+  const queue = buildRotationOrder(model || (strictTopTier ? '' : ep.defaultModel), fallbackQueue, excludeModels, excludeFamilies, { strictTopTier });
+  if (queue.length === 0) {
+    return {
+      ok: false,
+      modelRequested: model,
+      routedVia: null,
+      family: null,
+      verdict: null,
+      rawResponse: '',
+      attempts: [],
+      error: '严格高阶模式下没有可用的顶级工程模型候选',
+    };
+  }
   const concreteQueue = queue.filter((id) => !META_ROUTER_IDS.has(id.toLowerCase()) && !id.toLowerCase().startsWith('auto:'));
-  const metaQueue = queue.filter((id) => META_ROUTER_IDS.has(id.toLowerCase()) || id.toLowerCase().startsWith('auto:'));
+  const metaQueue = strictTopTier ? [] : queue.filter((id) => META_ROUTER_IDS.has(id.toLowerCase()) || id.toLowerCase().startsWith('auto:'));
   const attempts = [];
   const headers = {
     'Content-Type': 'application/json',
@@ -309,7 +345,17 @@ export async function callFreePoolJsonMember({
 
   let minCooldownMs = 0;
 
+  const recordOutcome = (candidateId, ok, latencyMs, reason) => {
+    if (!effectiveBoardPath) return;
+    try {
+      recordModelOutcome(effectiveBoardPath, candidateId, { ok, latencyMs, reason });
+    } catch {
+      // Non-fatal leaderboard persistence error.
+    }
+  };
+
   const tryCandidate = async (candidate) => {
+    const t0 = Date.now();
     try {
       const reqMessages = [
         { role: 'system', content: systemPrompt },
@@ -324,6 +370,7 @@ export async function callFreePoolJsonMember({
           temperature,
           stream: false,
         }),
+        redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),
       });
 
@@ -336,8 +383,9 @@ export async function callFreePoolJsonMember({
       }
 
       if (!res.ok) {
-        const msg = payload?.error?.message || payload?.error || rawText.slice(0, 220) || `HTTP ${res.status}`;
+        const msg = redactSecrets(payload?.error?.message || payload?.error || rawText.slice(0, 220) || `HTTP ${res.status}`, [ep.apiKey]);
         attempts.push({ model: candidate, status: res.status, error: String(msg) });
+        recordOutcome(candidate, false, Date.now() - t0, `HTTP ${res.status}`);
         if (res.status === 429 && maxCooldownWaitMs > 0) {
           const waitMs = extractRetryWaitMs(payload);
           if (waitMs > 0 && waitMs <= maxCooldownWaitMs && (minCooldownMs === 0 || waitMs < minCooldownMs)) {
@@ -368,6 +416,7 @@ export async function callFreePoolJsonMember({
 
       if (!content) {
         attempts.push({ model: candidate, status: 200, error: 'empty content' });
+        recordOutcome(candidate, false, Date.now() - t0, 'empty_content');
         return { done: false };
       }
 
@@ -389,6 +438,7 @@ export async function callFreePoolJsonMember({
             temperature: 0.1,
             stream: false,
           }),
+          redirect: 'error',
           signal: AbortSignal.timeout(Math.min(timeoutMs, 45000)),
         });
         if (repairRes.ok) {
@@ -396,6 +446,7 @@ export async function callFreePoolJsonMember({
           const repairedText = extractChatContent(repairPayload).trim();
           verdict = extractStructuredVerdict(repairedText);
           if (verdict) {
+            recordOutcome(candidate, true, Date.now() - t0, 'ok_repaired');
             return {
               done: true,
               result: {
@@ -412,9 +463,11 @@ export async function callFreePoolJsonMember({
           }
         }
         attempts.push({ model: candidate, status: 200, error: 'non-JSON response' });
+        recordOutcome(candidate, false, Date.now() - t0, 'non_json');
         return { done: false };
       }
 
+      recordOutcome(candidate, true, Date.now() - t0, 'ok');
       return {
         done: true,
         result: {
@@ -430,6 +483,7 @@ export async function callFreePoolJsonMember({
       };
     } catch (err) {
       attempts.push({ model: candidate, status: 0, error: err?.message || String(err) });
+      recordOutcome(candidate, false, Date.now() - t0, err?.message || 'exception');
       return { done: false };
     }
   };
@@ -480,15 +534,16 @@ function buildGoalAnchorBlock({ repo, rawIdea, clarification = '', stackedBranch
 
 function pickDistinctCouncilSlots(panel) {
   const members = panel?.members || [];
-  const fallbacks = [...new Set([...members.map((m) => m.id), ...(panel?.fallbackModels || ['fusion', 'auto:smart', 'auto:balanced'])])];
-  const proposerModel = members[0]?.id || 'auto:smart';
-  const criticModel = members.find((m) => m.family !== classifyModelFamily(proposerModel))?.id || fallbacks[0] || 'auto:balanced';
+  const rawFallbacks = panel?.fallbackModels || (panel?.strictTopTier ? [] : ['fusion', 'auto:smart', 'auto:balanced']);
+  const fallbacks = [...new Set([...members.map((m) => m.id), ...rawFallbacks])];
+  const proposerModel = members[0]?.id || (panel?.strictTopTier ? '' : 'auto:smart');
+  const criticModel = members.find((m) => m.family !== classifyModelFamily(proposerModel))?.id || fallbacks[0] || '';
   const arbiterModel =
     members.find(
       (m) =>
         m.family !== classifyModelFamily(proposerModel) &&
         m.family !== classifyModelFamily(criticModel),
-    )?.id || 'fusion';
+    )?.id || (panel?.strictTopTier ? fallbacks.find((id) => !META_ROUTER_IDS.has(String(id).toLowerCase())) || criticModel : 'fusion');
   return { proposerModel, criticModel, arbiterModel, fallbacks };
 }
 
@@ -523,12 +578,22 @@ export async function runSpecCouncil({
   runCommandFn = runCommand,
   fetchFn = fetch,
 }) {
-  const livePanel = panel || (await discoverLiveCouncilPanel(config, { fetchFn }));
+  const livePanel = panel || (await discoverLiveCouncilPanel(config, { fetchFn, specialization: 'reasoning' }));
+  const strictTopTier = Boolean(livePanel?.strictTopTier);
   const { proposerModel, criticModel, arbiterModel, fallbacks } = pickDistinctCouncilSlots(livePanel);
   const goalAnchor = buildGoalAnchorBlock({ repo: repoCfg.repo, rawIdea, clarification, stackedBranch });
   const repoSnapshot = buildRepoContextSnapshot(wtPath, { runCommandFn }).slice(0, 18000);
   const transcript = [];
   const participants = [];
+  if (!proposerModel) {
+    return {
+      ok: false,
+      decision: 'ERROR',
+      error: livePanel?.error || '无通过最强一档门槛的免费模型',
+      participants,
+      transcript,
+    };
+  }
 
   let latestSpec = null;
   let criticFeedback = '';
@@ -576,6 +641,7 @@ export async function runSpecCouncil({
       config,
       model: proposerModel,
       fallbackQueue: fallbacks,
+      strictTopTier,
       prompt: proposerPrompt,
       fetchFn,
     });
@@ -632,6 +698,7 @@ export async function runSpecCouncil({
       excludeModels: criticExclude,
       excludeFamilies: [propRes.family],
       fallbackQueue: fallbacks,
+      strictTopTier,
       prompt: criticPrompt,
       fetchFn,
     });
@@ -716,6 +783,7 @@ export async function runSpecCouncil({
     model: arbiterModel,
     excludeModels: arbiterExclude,
     fallbackQueue: fallbacks,
+    strictTopTier,
     prompt: arbiterPrompt,
     fetchFn,
   });
@@ -736,12 +804,19 @@ export async function runSpecCouncil({
     };
   }
 
-  const hasPeerAudit = Boolean(criticResult?.ok && criticResult?.verdict);
-  if (!hasPeerAudit) {
+  const criticApproved = Boolean(
+    criticResult?.ok &&
+      criticResult?.verdict &&
+      String(criticResult.verdict.verdict || '').toUpperCase() === 'APPROVE' &&
+      !criticResult.verdict.driftDetected,
+  );
+  if (!criticApproved) {
     return {
       ok: false,
       decision: 'ERROR',
-      error: '对抗审校与仲裁模型均不可用，拒绝接受未经对抗评审的单模型方案',
+      error: criticResult?.ok
+        ? `方案未通过独立对抗审查 (${criticFeedback || 'Critic 要求修订'}) 且仲裁未收敛，拒绝放行`
+        : '对抗审校与仲裁模型均不可用，拒绝接受未经对抗评审的单模型方案',
       participants,
       transcript,
     };
@@ -786,7 +861,8 @@ export async function runFailureDiagnosisCouncil({
   panel = null,
   fetchFn = fetch,
 }) {
-  const livePanel = panel || (await discoverLiveCouncilPanel(config, { fetchFn }));
+  const livePanel = panel || (await discoverLiveCouncilPanel(config, { fetchFn, specialization: 'reasoning' }));
+  const strictTopTier = Boolean(livePanel?.strictTopTier);
   const { proposerModel, criticModel, fallbacks } = pickDistinctCouncilSlots(livePanel);
 
   const diagPrompt = [
@@ -816,13 +892,14 @@ export async function runFailureDiagnosisCouncil({
   ].join('\n');
 
   const [resA, resB] = await Promise.all([
-    callFreePoolJsonMember({ config, model: proposerModel, fallbackQueue: fallbacks, prompt: diagPrompt, fetchFn }),
+    callFreePoolJsonMember({ config, model: proposerModel, fallbackQueue: fallbacks, strictTopTier, prompt: diagPrompt, fetchFn }),
     callFreePoolJsonMember({
       config,
       model: criticModel,
       excludeModels: [proposerModel],
       excludeFamilies: [classifyModelFamily(proposerModel)],
       fallbackQueue: fallbacks,
+      strictTopTier,
       prompt: diagPrompt,
       fetchFn,
     }),
@@ -867,7 +944,8 @@ export async function runCodeReviewCouncil({
   panel = null,
   fetchFn = fetch,
 }) {
-  const livePanel = panel || (await discoverLiveCouncilPanel(config, { fetchFn }));
+  const livePanel = panel || (await discoverLiveCouncilPanel(config, { fetchFn, specialization: 'coding' }));
+  const strictTopTier = Boolean(livePanel?.strictTopTier);
   const { proposerModel, criticModel, arbiterModel, fallbacks } = pickDistinctCouncilSlots(livePanel);
 
   const sharedContext = [
@@ -913,13 +991,14 @@ export async function runCodeReviewCouncil({
   ].join('\n');
 
   const [resA, resB] = await Promise.all([
-    callFreePoolJsonMember({ config, model: proposerModel, fallbackQueue: fallbacks, prompt: promptCorrectness, fetchFn }),
+    callFreePoolJsonMember({ config, model: proposerModel, fallbackQueue: fallbacks, strictTopTier, prompt: promptCorrectness, fetchFn }),
     callFreePoolJsonMember({
       config,
       model: criticModel,
       excludeModels: [proposerModel],
       excludeFamilies: [classifyModelFamily(proposerModel)],
       fallbackQueue: fallbacks,
+      strictTopTier,
       prompt: promptAntiDrift,
       fetchFn,
     }),
@@ -979,7 +1058,12 @@ export async function runCodeReviewCouncil({
     };
   }
 
-  if (approveCount === validResults.length && validResults.length >= 2) {
+  const concreteParticipants = participants.filter((p) => {
+    const lower = String(p?.model || '').trim().toLowerCase();
+    return lower && !META_ROUTER_IDS.has(lower) && !lower.startsWith('auto:') && !lower.startsWith('fusion(');
+  });
+  const distinctFamiliesCount = new Set(concreteParticipants.map((p) => p.family).filter(Boolean)).size;
+  if (approveCount === validResults.length && validResults.length >= 2 && distinctFamiliesCount >= 2) {
     if (isLowAegRisk) {
       return {
         verdict: 'APPROVE',
@@ -1005,6 +1089,7 @@ export async function runCodeReviewCouncil({
       model: arbiterModel,
       excludeModels: participants.map((p) => p.model),
       fallbackQueue: fallbacks,
+      strictTopTier,
       prompt: [
         `# Role: 代码审查分歧裁决官`,
         sharedContext,
@@ -1068,17 +1153,19 @@ export async function runBranchRouteCouncil({
 
   const eligibleMap = new Map(eligible.map((w) => [w.branch, w]));
   const prompt = buildBranchRouterBrief({ repo: repoCfg.repo, rawIdea, workstreams: eligible });
-  const livePanel = panel || (await discoverLiveCouncilPanel(config, { fetchFn }));
+  const livePanel = panel || (await discoverLiveCouncilPanel(config, { fetchFn, specialization: 'coding' }));
+  const strictTopTier = Boolean(livePanel?.strictTopTier);
   const { proposerModel, criticModel, arbiterModel, fallbacks } = pickDistinctCouncilSlots(livePanel);
 
   const [resA, resB] = await Promise.all([
-    callFreePoolJsonMember({ config, model: proposerModel, fallbackQueue: fallbacks, prompt, fetchFn, timeoutMs: 45000 }),
+    callFreePoolJsonMember({ config, model: proposerModel, fallbackQueue: fallbacks, strictTopTier, prompt, fetchFn, timeoutMs: 45000 }),
     callFreePoolJsonMember({
       config,
       model: criticModel,
       excludeModels: [proposerModel],
       excludeFamilies: [classifyModelFamily(proposerModel)],
       fallbackQueue: fallbacks,
+      strictTopTier,
       prompt,
       fetchFn,
       timeoutMs: 45000,
@@ -1151,6 +1238,7 @@ export async function runBranchRouteCouncil({
       model: arbiterModel,
       excludeModels: modelsUsed,
       fallbackQueue: fallbacks,
+      strictTopTier,
       prompt: arbPrompt,
       fetchFn,
       timeoutMs: 45000,
@@ -1191,6 +1279,7 @@ async function runCliSelfTest() {
     config,
     model: proposerModel,
     fallbackQueue: fallbacks,
+    strictTopTier: true,
     timeoutMs: 25000,
     prompt: 'Propose 1 micro-step to verify CLI health check. Reply with JSON: {"decision":"READY","step":"verify --version exit 0"}',
   });
@@ -1200,6 +1289,7 @@ async function runCliSelfTest() {
     excludeModels: [prop.modelRequested, prop.routedVia].filter(Boolean),
     excludeFamilies: prop.family ? [prop.family] : [],
     fallbackQueue: fallbacks,
+    strictTopTier: true,
     timeoutMs: 25000,
     prompt: `Audit this micro-step from ${prop.routedVia}: ${JSON.stringify(prop.verdict)}. Reply with JSON: {"verdict":"APPROVE","note":"ok"}`,
   });

@@ -368,6 +368,7 @@ test('runFailureDiagnosisCouncil and runBranchRouteCouncil aggregate multi-famil
   assert.equal(routeRes.confidence, 'high');
 
   const panelProbe = await discoverLiveCouncilPanel(TEST_CFG, {
+    leaderboard: {},
     fetchFn: async () =>
       new Response(
         JSON.stringify({ data: [{ id: 'nemotron-3.5-lightning', available: true, execution_status: 'ready', context_window: 80000 }] }),
@@ -375,4 +376,85 @@ test('runFailureDiagnosisCouncil and runBranchRouteCouncil aggregate multi-famil
       ),
   });
   assert.equal(panelProbe.members[0].id, 'nemotron-3.5-lightning');
+});
+
+test('runSpecCouncil fails closed on REVISE/driftDetected when Arbiter fails, and runCodeReviewCouncil refuses single-family approval', async () => {
+  const tmpWt = fs.mkdtempSync(path.join(os.tmpdir(), 'council-sec-'));
+  try {
+    const panel = {
+      members: [
+        { id: 'nemotron-3-ultra-550b', family: 'nemotron' },
+        { id: 'qwen3.8-max', family: 'qwen' },
+      ],
+      fallbackModels: [],
+    };
+    let nCall = 0;
+    const disputedSpec = await runSpecCouncil({
+      config: TEST_CFG,
+      repoCfg: { repo: 'qiezixin-peng/demo' },
+      wtPath: tmpWt,
+      rawIdea: 'Add config parser',
+      panel,
+      runCommandFn: () => ({ ok: true, stdout: 'src/config.js\n' }),
+      fetchFn: async (_u, opts) => {
+        nCall += 1;
+        const body = JSON.parse(opts.body);
+        if (nCall === 1 || nCall === 3) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content:
+                      '```json\n{"decision":"READY","title":"feat: parser","issueType":"type:feature","priority":"priority:p2","problem":"p","proposedSolution":"s","targetFiles":["src/config.js"],"acceptanceCriteria":["ok"],"outOfScope":[]}\n```',
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'x-routed-via': body.model } },
+          );
+        }
+        if (nCall === 2 || nCall === 4) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: '```json\n{"verdict":"REVISE","driftDetected":true,"feedback":"scope drifted","riskNotes":"missing edge check"}\n```',
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'x-routed-via': body.model } },
+          );
+        }
+        // Arbiter fails (nCall === 5)
+        return new Response('arbiter down', { status: 500 });
+      },
+    });
+    assert.equal(disputedSpec.ok, false);
+    assert.match(disputedSpec.error, /仲裁|拒绝放行/);
+
+    const singleFamilyRev = await runCodeReviewCouncil({
+      config: TEST_CFG,
+      repoCfg: { repo: 'qiezixin-peng/demo' },
+      goalAnchor: '<GOAL_ANCHOR>demo</GOAL_ANCHOR>',
+      spec: { title: 'demo', proposedSolution: 'demo', acceptanceCriteria: [] },
+      changedFiles: ['a.js'],
+      diffText: '+const a = 1;',
+      verifyRes: { kind: 'aeg', ok: true, summaryText: 'L1 passed', aeg: { riskLevel: 'L1' } },
+      panel: { members: [{ id: 'nemotron-3-ultra-550b', family: 'nemotron' }], fallbackModels: [] },
+      fetchFn: async (_u, opts) =>
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '```json\n{"verdict":"APPROVE","driftDetected":false,"summary":"ok","issues":[]}\n```' } }],
+          }),
+          { status: 200, headers: { 'x-routed-via': JSON.parse(opts.body).model } },
+        ),
+    });
+    assert.equal(singleFamilyRev.verdict, 'ESCALATE');
+    assert.equal(singleFamilyRev.escalateToSubscription, true);
+  } finally {
+    fs.rmSync(tmpWt, { recursive: true, force: true });
+  }
 });

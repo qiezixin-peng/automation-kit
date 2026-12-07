@@ -20,6 +20,7 @@ import {
   isSafeTargetBranchName,
   isSensitivePath,
   postIssueComment,
+  redactSecrets,
   releaseLock,
   runCommand,
   setupWorktree,
@@ -39,6 +40,13 @@ import {
 } from './council-engine.mjs';
 import { loadProjectMetadata, setProjectItemFields, updateProjectDraftIssue } from './project-sync.mjs';
 import { discoverAllRepos, ensureLocalRepoClone, normalizeAutoDiscoverConfig } from './repo-discovery.mjs';
+import {
+  ensureSandboxBranch,
+  ensureSandboxRollupPr,
+  getSandboxBranchName,
+  isSandboxRepo,
+  tryAutoMergeIntoSandbox,
+} from './sandbox-branch.mjs';
 
 export { extractStructuredVerdict };
 
@@ -429,11 +437,11 @@ export function buildCodeReviewerBrief({
   ].join('\n');
 }
 
-function writeWorktreeDiffSnapshot(wtPath, changedFiles, snapshotPath) {
-  runCommand('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
-  const trackedDiff = runCommand('git', ['-C', wtPath, 'diff', 'HEAD'], { allowFailure: true }).stdout || '';
-  const statusOut = runCommand('git', ['-C', wtPath, 'status', '--short'], { allowFailure: true }).stdout || '';
-  const untrackedRes = runCommand('git', ['-C', wtPath, 'ls-files', '--others', '--exclude-standard'], {
+function writeWorktreeDiffSnapshot(wtPath, changedFiles, snapshotPath, { baseRef = 'HEAD', runCommandFn = runCommand } = {}) {
+  runCommandFn('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
+  const trackedDiff = runCommandFn('git', ['-C', wtPath, 'diff', baseRef], { allowFailure: true }).stdout || '';
+  const statusOut = runCommandFn('git', ['-C', wtPath, 'status', '--short'], { allowFailure: true }).stdout || '';
+  const untrackedRes = runCommandFn('git', ['-C', wtPath, 'ls-files', '--others', '--exclude-standard'], {
     allowFailure: true,
   });
   const untrackedFiles = (untrackedRes.stdout || '')
@@ -443,11 +451,18 @@ function writeWorktreeDiffSnapshot(wtPath, changedFiles, snapshotPath) {
 
   const untrackedSections = [];
   for (const relPath of untrackedFiles) {
+    if (isSensitivePath(relPath)) continue;
     const abs = path.join(wtPath, relPath);
-    if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) continue;
+    let st;
+    try {
+      st = fs.lstatSync(abs);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || st.isDirectory()) continue;
     let body = '';
     try {
-      body = fs.readFileSync(abs, 'utf8').slice(0, 16000);
+      body = redactSecrets(fs.readFileSync(abs, 'utf8')).slice(0, 16000);
     } catch {
       body = '(binary or unreadable file)';
     }
@@ -456,10 +471,10 @@ function writeWorktreeDiffSnapshot(wtPath, changedFiles, snapshotPath) {
 
   const content = [
     `=== GIT STATUS ===`,
-    statusOut.trim(),
+    redactSecrets(statusOut.trim()),
     ``,
-    `=== TRACKED DIFF (git diff HEAD) ===`,
-    trackedDiff.slice(0, 48000),
+    `=== TRACKED DIFF (git diff ${baseRef}) ===`,
+    redactSecrets(trackedDiff).slice(0, 48000),
     ``,
     untrackedSections.join('\n\n').slice(0, 32000),
   ].join('\n');
@@ -560,12 +575,14 @@ function blockIdea({ config, repoCfg, dirs, ideaStorePath, ideaRecord, role, rea
   const repo = repoCfg.repo;
   ideaRecord.stage = 'blocked';
   ideaRecord.activeRole = role;
-  ideaRecord.blockedReason = reason;
-  ideaRecord.questionsForUser = questions;
-  pushTimeline(ideaStorePath, ideaRecord, role, 'blocked', reason);
+  const safeReason = redactSecrets(reason);
+  const safeQuestions = (Array.isArray(questions) ? questions : []).map((q) => redactSecrets(q));
+  ideaRecord.blockedReason = safeReason;
+  ideaRecord.questionsForUser = safeQuestions;
+  pushTimeline(ideaStorePath, ideaRecord, role, 'blocked', safeReason);
 
-  const qBlock = questions.length
-    ? `\n\n需要你确认：\n${questions.map((q, i) => `${i + 1}. ${q}`).join('\n')}`
+  const qBlock = safeQuestions.length
+    ? `\n\n需要你确认：\n${safeQuestions.map((q, i) => `${i + 1}. ${q}`).join('\n')}`
     : '';
 
   if (ideaRecord.issueNumber) {
@@ -589,21 +606,25 @@ function blockIdea({ config, repoCfg, dirs, ideaStorePath, ideaRecord, role, rea
         repo,
         ideaRecord.issueNumber,
         dirs.tmp,
-        `${AUTOPILOT_BOT_MARKER}\n${formatMentionPrefix(config)}⚠️ AI 自动化流水线在 **${role}** 阶段需要你确认，已移入 \`Blocked\`。\n\n- 原因：${reason}${qBlock}\n\n> 直接在本 Issue 下面回复你的决定，后台会自动识别并接力跑完。`,
+        redactSecrets(
+          `${AUTOPILOT_BOT_MARKER}\n${formatMentionPrefix(config)}⚠️ AI 自动化流水线在 **${role}** 阶段需要你确认，已移入 \`Blocked\`。\n\n- 原因：${safeReason}${qBlock}\n\n> 直接在本 Issue 下面回复你的决定，后台会自动识别并接力跑完。`,
+        ),
       );
     } catch (err) {
       console.warn(`[idea-pipeline] Failed posting blocked comment: ${err?.message || err}`);
     }
   } else if (ideaRecord.projectItemId) {
-    const statusText = [
-      `### ⚠️ Blocked（等待你确认 · ${role}）`,
-      `- **仓库**：\`${repo}\``,
-      `- **原因**：${reason}`,
-      qBlock,
-      `\n> 请直接编辑本卡片补充决定，并拖回 \`Todo\`，后台自动化会自动检测并继续执行。`,
-    ]
-      .filter(Boolean)
-      .join('\n');
+    const statusText = redactSecrets(
+      [
+        `### ⚠️ Blocked（等待你确认 · ${role}）`,
+        `- **仓库**：\`${repo}\``,
+        `- **原因**：${safeReason}`,
+        qBlock,
+        `\n> 请直接编辑本卡片补充决定，并拖回 \`Todo\`，后台自动化会自动检测并继续执行。`,
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    );
     syncIdeaProjectCard({
       config,
       ideaRecord,
@@ -643,7 +664,7 @@ export async function runBranchRouteRelay({
   ideaRecord.activeRole = 'AI 0 · 智能判断分叉归属';
   upsertIdeaRecord(ideaStorePath, ideaRecord);
 
-  if (repoCfg.localPath && fs.existsSync(repoCfg.localPath)) {
+  if (repoCfg.localPath && fs.existsSync(repoCfg.localPath) && !repoCfg.useIsolatedClone) {
     runCommandFn('git', ['-C', repoCfg.localPath, 'fetch', 'origin', '--prune'], {
       allowFailure: true,
       timeoutMs: 60000,
@@ -664,21 +685,32 @@ export async function runBranchRouteRelay({
     }
   }
 
+  const sandboxBranch = isSandboxRepo(repoCfg) ? getSandboxBranchName(repoCfg) : null;
+  if (sandboxBranch) {
+    openPrs = openPrs.filter((p) => p?.head?.ref !== sandboxBranch && (!p?.base?.ref || p.base.ref === sandboxBranch));
+  }
+
   const ideas = loadIdeasStore(ideaStorePath).filter((x) => x.id !== ideaRecord.id);
-  const workstreams = buildWorkstreamsForRepo({
+  const rawWorkstreams = buildWorkstreamsForRepo({
     repoCfg,
     openPrs,
     ideas,
     runCommandFn,
     includeUnmergedWithoutPr: true,
   });
+  const workstreams = sandboxBranch
+    ? rawWorkstreams.filter(
+        (w) => w.branch !== sandboxBranch && !isProtectedBranchName(w.branch, repoCfg.defaultBranch || 'main'),
+      )
+    : rawWorkstreams;
 
   const combinedIdea = [ideaRecord.rawIdea, ideaRecord.clarification].filter(Boolean).join('\n');
   const routeImpl =
     decideRouteFn || (isFreePoolCouncilEnabled(config, repoCfg) ? runBranchRouteCouncil : decideBranchRoute);
+  const routerRepoCfg = dirs?.tmp ? { ...repoCfg, localPath: dirs.tmp } : repoCfg;
   const decision = await routeImpl({
     config,
-    repoCfg,
+    repoCfg: routerRepoCfg,
     rawIdea: combinedIdea,
     workstreams,
     dirs,
@@ -693,7 +725,8 @@ export async function runBranchRouteRelay({
   if (
     decision.action === 'stack' &&
     decision.targetBranch &&
-    isSafeTargetBranchName(decision.targetBranch, defaultBranch)
+    isSafeTargetBranchName(decision.targetBranch, defaultBranch) &&
+    (!sandboxBranch || decision.targetBranch !== sandboxBranch)
   ) {
     ideaRecord.branchMode = 'stack';
     ideaRecord.targetBranch = decision.targetBranch;
@@ -753,7 +786,11 @@ async function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, 
   let wtPath = null;
 
   try {
-    const setup = setupWorktree(repoCfg, dirs.worktrees, `idea-${ideaRecord.id.slice(0, 8)}`, 'plan', { targetBranch });
+    const sandboxBase = !targetBranch && isSandboxRepo(repoCfg) ? ensureSandboxBranch(repoCfg).sandboxBranch : null;
+    const setup = setupWorktree(repoCfg, dirs.worktrees, `idea-${ideaRecord.id.slice(0, 8)}`, 'plan', {
+      targetBranch,
+      baseBranch: sandboxBase,
+    });
     wtPath = setup.wtPath;
     let feedback = '';
     let spec = null;
@@ -837,7 +874,7 @@ async function runSpecRelay({ config, repoCfg, dirs, ideaStorePath, ideaRecord, 
 
         const { res: refRes, verdict: refVerdict } = await invokeAgentJsonVerdict({
           config,
-          role: 'idea_refiner',
+          role: isFreePoolCouncilEnabled(config, repoCfg) ? 'spec_reviewer' : 'idea_refiner',
           repoCfg,
           wtPath,
           dirs,
@@ -1155,6 +1192,10 @@ export async function runDevAndCodeReviewRelay({
   failureDiagnosisFn = runFailureDiagnosisCouncil,
   codeReviewCouncilFn = runCodeReviewCouncil,
   ghJsonFn = ghJson,
+  isSandboxRepoFn = isSandboxRepo,
+  ensureSandboxBranchFn = ensureSandboxBranch,
+  tryAutoMergeIntoSandboxFn = tryAutoMergeIntoSandbox,
+  ensureSandboxRollupPrFn = ensureSandboxRollupPr,
 }) {
   const maxFixRounds = config.pipeline?.maxFixRounds ?? config.maxFixRounds ?? 5;
   const maxReviewRounds = config.pipeline?.maxReviewRounds ?? 4;
@@ -1169,16 +1210,30 @@ export async function runDevAndCodeReviewRelay({
     .join('\n');
 
   let wtPath = null;
-  let bootstrapState = { createdJunctions: [], createdVenvDir: null };
+  const bootstrapState = { createdJunctions: [], createdVenvDir: null };
 
   try {
     const workRef = ideaRecord.issueNumber || `idea-${ideaRecord.id.slice(0, 8)}`;
     const targetBranch = ideaRecord.branchMode === 'stack' && ideaRecord.targetBranch ? ideaRecord.targetBranch : null;
-    const setup = setupWorktreeFn(repoCfg, dirs.worktrees, workRef, 'implement', { targetBranch });
+    const sandboxEnabled = isSandboxRepoFn(repoCfg);
+    const sandboxBranch = sandboxEnabled ? getSandboxBranchName(repoCfg) : null;
+    if (sandboxEnabled && !targetBranch) {
+      ensureSandboxBranchFn(repoCfg, { sandboxBranch, runCommandFn });
+    }
+    const setup = setupWorktreeFn(repoCfg, dirs.worktrees, workRef, 'implement', {
+      targetBranch,
+      baseBranch: sandboxBranch,
+    });
     wtPath = setup.wtPath;
     const branchName = setup.branchName;
     const defaultBranch = setup.defaultBranch;
-    bootstrapState = bootstrapWorktreeFn(repoCfg, wtPath);
+    const prBaseBranch = sandboxEnabled ? sandboxBranch : defaultBranch;
+    const initialHeadSha =
+      runCommandFn('git', ['-C', wtPath, 'rev-parse', 'HEAD'], { allowFailure: true }).stdout?.trim() || 'HEAD';
+    const bsRes = bootstrapWorktreeFn(repoCfg, wtPath, bootstrapState);
+    if (bsRes && bsRes !== bootstrapState && typeof bsRes === 'object') {
+      Object.assign(bootstrapState, bsRes);
+    }
     ideaRecord.modelTrace = ideaRecord.modelTrace || {};
     ideaRecord.branch = branchName;
 
@@ -1355,7 +1410,7 @@ export async function runDevAndCodeReviewRelay({
     for (let reviewRound = 1; reviewRound <= maxReviewRounds; reviewRound += 1) {
       cleanupBootstrapArtifacts(wtPath, { createdJunctions: [], createdVenvDir: null });
       runCommandFn('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
-      const changedFiles = getChangedFilesFn(wtPath);
+      const changedFiles = getChangedFilesFn(wtPath, { baseRef: initialHeadSha });
       if (changedFiles.length === 0) {
         blockIdea({
           config,
@@ -1388,7 +1443,7 @@ export async function runDevAndCodeReviewRelay({
       upsertIdeaRecord(ideaStorePath, ideaRecord);
 
       const diffFilePath = path.join(dirs.briefs, `idea-${ideaRecord.id}-diff-${reviewRound}.txt`);
-      writeWorktreeDiffSnapshot(wtPath, changedFiles, diffFilePath);
+      writeWorktreeDiffSnapshot(wtPath, changedFiles, diffFilePath, { baseRef: initialHeadSha, runCommandFn });
       const diffText = fs.existsSync(diffFilePath) ? fs.readFileSync(diffFilePath, 'utf8') : '';
 
       let needSubFinalReview = true;
@@ -1451,7 +1506,9 @@ export async function runDevAndCodeReviewRelay({
         const trackedDiffBeforeReview =
           runCommandFn('git', ['-C', wtPath, 'diff', 'HEAD'], { allowFailure: true }).stdout || '';
 
-        const reviewRole = selectCodeReviewRole(verifyRes);
+        const reviewRole = isFreePoolCouncilEnabled(config, repoCfg)
+          ? 'code_review_high'
+          : selectCodeReviewRole(verifyRes);
         const { res: revRes, verdict: parsedReviewVerdict } = await invokeAgentJsonVerdict({
           config,
           role: reviewRole,
@@ -1626,7 +1683,7 @@ export async function runDevAndCodeReviewRelay({
 
     cleanupBootstrapArtifacts(wtPath, bootstrapState);
     runCommandFn('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
-    const finalChanged = getChangedFilesFn(wtPath);
+    const finalChanged = getChangedFilesFn(wtPath, { baseRef: initialHeadSha });
     const sensitiveFinal = finalChanged.filter(isSensitivePath);
     if (finalChanged.length === 0 || sensitiveFinal.length > 0) {
       blockIdea({
@@ -1641,46 +1698,52 @@ export async function runDevAndCodeReviewRelay({
       return { ok: false };
     }
 
-    if (isProtectedBranchName(branchName, defaultBranch)) {
-      throw new Error(`安全拦截：严禁直接推送到受保护主线分支 ${branchName}`);
+    if (!isSafeTargetBranchName(branchName, defaultBranch) || (sandboxBranch && branchName === sandboxBranch)) {
+      throw new Error(`安全拦截：严禁直接推送到受保护分支或沙盒合并目标 ${branchName}`);
     }
-    runCommandFn('git', ['-C', wtPath, 'add', '-A']);
     const cleanTitle = String(spec.title || (ideaRecord.issueNumber ? `Issue #${ideaRecord.issueNumber}` : workRef))
       .replace(/[\r\n]+/g, ' ')
       .trim();
-    const commitPrefix = ideaRecord.issueNumber ? `ai(issue-#${ideaRecord.issueNumber})` : `ai(${workRef})`;
-    runCommandFn('git', ['-C', wtPath, 'commit', '-m', `${commitPrefix}: ${cleanTitle.slice(0, 72)}`]);
-    runCommandFn('git', ['-C', wtPath, 'push', '-u', 'origin', branchName], { timeoutMs: 120000 });
+    const pendingWorktreeChanges = getChangedFilesFn(wtPath);
+    if (pendingWorktreeChanges.length > 0) {
+      runCommandFn('git', ['-C', wtPath, 'add', '-A']);
+      const commitPrefix = ideaRecord.issueNumber ? `ai(issue-#${ideaRecord.issueNumber})` : `ai(${workRef})`;
+      runCommandFn('git', ['-C', wtPath, 'commit', '-m', `${commitPrefix}: ${cleanTitle.slice(0, 72)}`]);
+    }
+    runCommandFn('git', ['-C', wtPath, 'push', '-u', 'origin', `HEAD:refs/heads/${branchName}`], { timeoutMs: 120000 });
 
     const isDraft = Boolean(verifyRes.aeg?.requireApproval);
     const trace = ideaRecord.modelTrace || {};
     const councilLines = formatMultiModelSummary(trace);
-    const prBody = [
-      ideaRecord.issueNumber ? `## 关联 Issue\n\nCloses #${ideaRecord.issueNumber}\n` : '',
-      `## 4-AI 接力摘要`,
-      ``,
-      ideaRecord.branchDecision?.reason
-        ? `- **⓪ 分叉路由 (${trace.ai0 || 'AI 0'})**：${ideaRecord.branchDecision.reason}`
-        : '',
-      `- **① 需求细化 (${trace.ai1 || 'AI 1'})**：${spec.problem}`,
-      `- **② 方案防飘逸审校 (${trace.ai2 || 'AI 2'})**：${ideaRecord.specReviewerNotes || '通过'}`,
-      `- **③ 自动开发 (${trace.ai3 || ai3Label})**：${agyDevRes.response.trim().slice(0, 3000) || cleanTitle}`,
-      `- **④ 独立审查 (${trace.ai4 || 'AI 4'})**：${ideaRecord.codeReviewSummary || 'APPROVE'}`,
-      councilLines.length ? `\n## 多模型协同与防飘逸记录\n\n${councilLines.join('\n')}` : '',
-      ``,
-      `## 独立验收结果`,
-      ``,
-      `- 验证方式：\`${verifyRes.kind}\``,
-      `- 详情：${verifyRes.summaryText}`,
-      isDraft ? `- ⚠️ AEG 判定 \`require_approval\`，已创建 Draft PR，请人工审批后决定是否合并。` : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
+    const prBody = redactSecrets(
+      [
+        ideaRecord.issueNumber ? `## 关联 Issue\n\nCloses #${ideaRecord.issueNumber}\n` : '',
+        `## 4-AI 接力摘要`,
+        ``,
+        ideaRecord.branchDecision?.reason
+          ? `- **⓪ 分叉路由 (${trace.ai0 || 'AI 0'})**：${ideaRecord.branchDecision.reason}`
+          : '',
+        `- **① 需求细化 (${trace.ai1 || 'AI 1'})**：${spec.problem}`,
+        `- **② 方案防飘逸审校 (${trace.ai2 || 'AI 2'})**：${ideaRecord.specReviewerNotes || '通过'}`,
+        `- **③ 自动开发 (${trace.ai3 || ai3Label})**：${agyDevRes.response.trim().slice(0, 3000) || cleanTitle}`,
+        `- **④ 独立审查 (${trace.ai4 || 'AI 4'})**：${ideaRecord.codeReviewSummary || 'APPROVE'}`,
+        councilLines.length ? `\n## 多模型协同与防飘逸记录\n\n${councilLines.join('\n')}` : '',
+        ``,
+        `## 独立验收结果`,
+        ``,
+        `- 验证方式：\`${verifyRes.kind}\``,
+        `- 详情：${verifyRes.summaryText}`,
+        isDraft ? `- ⚠️ AEG 判定 \`require_approval\`，已创建 Draft PR，请人工审批后决定是否合并。` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    );
 
     let prUrl = '';
     let prNumber = null;
     let prNodeId = null;
     let stackedOntoExistingPr = false;
+    let actualPrBaseBranch = prBaseBranch;
 
     const existingOpenPrs = setup.isStacked
       ? ghJsonFn([
@@ -1693,7 +1756,7 @@ export async function runDevAndCodeReviewRelay({
           '--state',
           'open',
           '--json',
-          'number,url,id,body,isDraft',
+          'number,url,id,body,isDraft,baseRefName',
         ])
       : [];
 
@@ -1707,6 +1770,7 @@ export async function runDevAndCodeReviewRelay({
         prUrl = existingPr.url;
         prNumber = existingPr.number;
         prNodeId = existingPr.id;
+        actualPrBaseBranch = existingPr.baseRefName || prBaseBranch;
 
         if (ideaRecord.issueNumber) {
           const closeTag = `Closes #${ideaRecord.issueNumber}`;
@@ -1729,7 +1793,9 @@ export async function runDevAndCodeReviewRelay({
         const stackedCommentFile = path.join(dirs.tmp, `idea-pr-comment-${workRef}-${Date.now()}.md`);
         fs.writeFileSync(
           stackedCommentFile,
-          `### 🌿 同分叉叠加提交：${cleanTitle}${ideaRecord.issueNumber ? ` (#${ideaRecord.issueNumber})` : ''}\n\n${prBody}`,
+          redactSecrets(
+            `${AUTOPILOT_BOT_MARKER}\n### 🌿 同分叉叠加提交：${cleanTitle}${ideaRecord.issueNumber ? ` (#${ideaRecord.issueNumber})` : ''}\n\n${prBody}`,
+          ),
           'utf8',
         );
         try {
@@ -1752,7 +1818,7 @@ export async function runDevAndCodeReviewRelay({
           '--repo',
           repoCfg.repo,
           '--base',
-          defaultBranch,
+          prBaseBranch,
           '--head',
           branchName,
           '--title',
@@ -1795,13 +1861,15 @@ export async function runDevAndCodeReviewRelay({
         config,
         ideaRecord,
         statusName: 'Waiting Review',
-        statusSectionText: [
-          `### 🟣 Waiting Review（PR 已就绪，等你审核合并）`,
-          `- **PR**：${prUrl}`,
-          `- **分支**：\`${branchName}\` → \`${defaultBranch}\``,
-          `- **独立验收**：${verifyRes.summaryText}`,
-          ...councilLines,
-        ].join('\n'),
+        statusSectionText: redactSecrets(
+          [
+            `### 🟣 Waiting Review（PR 已就绪，等你审核合并）`,
+            `- **PR**：${prUrl}`,
+            `- **分支**：\`${branchName}\` → \`${actualPrBaseBranch}\``,
+            `- **独立验收**：${verifyRes.summaryText}`,
+            ...councilLines,
+          ].join('\n'),
+        ),
       });
     }
 
@@ -1812,16 +1880,18 @@ export async function runDevAndCodeReviewRelay({
           repoCfg.repo,
           ideaRecord.issueNumber,
           dirs.tmp,
-          [
-            `${AUTOPILOT_BOT_MARKER}`,
-            `${commentPrefix}✅ 自动化流水线已完成多模型协同、独立验证与交叉审查${stackedOntoExistingPr ? `（已叠加到分叉 PR #${prNumber}，未合入主线）` : isDraft ? '（AEG 要求人工审批，已设为 Draft PR）' : '（独立分叉已就绪，等你审核后合并）'}。`,
-            ``,
-            `- **PR 链接**：${prUrl}`,
-            `- **分支**：\`${branchName}\` → \`${defaultBranch}\``,
-            `- **独立验证**：${verifyRes.summaryText}`,
-            `- **代码审查**：${ideaRecord.codeReviewSummary}`,
-            ...councilLines,
-          ].join('\n'),
+          redactSecrets(
+            [
+              `${AUTOPILOT_BOT_MARKER}`,
+              `${commentPrefix}✅ 自动化流水线已完成多模型协同、独立验证与交叉审查${stackedOntoExistingPr ? `（已叠加到分叉 PR #${prNumber}，未合入主线）` : isDraft ? '（AEG 要求人工审批，已设为 Draft PR）' : '（独立分叉已就绪，等你审核后合并）'}。`,
+              ``,
+              `- **PR 链接**：${prUrl}`,
+              `- **分支**：\`${branchName}\` → \`${actualPrBaseBranch}\``,
+              `- **独立验证**：${verifyRes.summaryText}`,
+              `- **代码审查**：${ideaRecord.codeReviewSummary}`,
+              ...councilLines,
+            ].join('\n'),
+          ),
         );
       } catch (commentErr) {
         console.warn(`[idea-pipeline] Non-fatal PR comment error: ${commentErr?.message || commentErr}`);
@@ -1839,24 +1909,115 @@ export async function runDevAndCodeReviewRelay({
       });
     }
 
-    ideaRecord.stage = 'pr_ready';
+    let sandboxMergeRes = { merged: false, reason: 'not_sandbox' };
+    let rollupRes = null;
+    if (sandboxEnabled && !isDraft && prNumber && actualPrBaseBranch === sandboxBranch) {
+      sandboxMergeRes = tryAutoMergeIntoSandboxFn({
+        repoCfg,
+        prNumber,
+        prBaseBranch: actualPrBaseBranch,
+        sandboxBranch,
+        verifyOk: Boolean(verifyRes.ok),
+        reviewOk: true,
+        isDraft,
+        runCommandFn,
+        ghJsonFn,
+      });
+      if (sandboxMergeRes.merged) {
+        try {
+          rollupRes = ensureSandboxRollupPrFn({
+            repoCfg,
+            sandboxBranch,
+            defaultBranch,
+            runCommandFn,
+            ghJsonFn,
+            tmpDir: dirs.tmp,
+          });
+          if (rollupRes?.prNodeId) {
+            trySyncProjectStatus(config, repoCfg, rollupRes.prNodeId, 'Waiting Review', [issueType, priority]);
+          }
+        } catch (rollupErr) {
+          console.warn(`[idea-pipeline] Non-fatal sandbox rollup warning: ${rollupErr?.message || rollupErr}`);
+        }
+
+        if (ideaRecord.issueNumber) {
+          safeEditIssueLabels(repoCfg.repo, ideaRecord.issueNumber, {
+            remove: ['status:in-progress', 'status:waiting-review'],
+          });
+          if (ideaRecord.issueNodeId) {
+            trySyncProjectStatus(config, repoCfg, ideaRecord.issueNodeId, 'Done', [issueType, priority]);
+          } else if (ideaRecord.projectItemId) {
+            syncIdeaProjectCard({ config, ideaRecord, statusName: 'Done' });
+          }
+          try {
+            postIssueComment(
+              repoCfg.repo,
+              ideaRecord.issueNumber,
+              dirs.tmp,
+              [
+                `${AUTOPILOT_BOT_MARKER}`,
+                `🚀 **已自动合入沙盒演进线 \`${sandboxBranch}\`**（\`${defaultBranch}\` 主线未受任何改动）。`,
+                `- 交付 PR：${prUrl}`,
+                rollupRes?.prUrl ? `- 沙盒总览 Draft PR（待你抽空验收合入主线）：${rollupRes.prUrl}` : '',
+              ]
+                .filter(Boolean)
+                .join('\n'),
+            );
+          } catch {
+            // Non-fatal.
+          }
+        } else if (ideaRecord.projectItemId && ideaRecord.draftIssueId) {
+          syncIdeaProjectCard({
+            config,
+            ideaRecord,
+            statusName: 'Done',
+            statusSectionText: [
+              `### 🟢 Done（已自动合入沙盒演进线 \`${sandboxBranch}\`）`,
+              `- **交付 PR**：${prUrl}`,
+              rollupRes?.prUrl ? `- **沙盒汇总 Draft PR（未动主线）**：${rollupRes.prUrl}` : '',
+              `- **独立验收**：${verifyRes.summaryText}`,
+            ]
+              .filter(Boolean)
+              .join('\n'),
+          });
+        }
+      }
+    }
+
+    ideaRecord.stage = sandboxMergeRes.merged ? 'sandbox_merged' : 'pr_ready';
     ideaRecord.currentStep = 5;
-    ideaRecord.activeRole = '等待人工 Merge';
+    ideaRecord.activeRole = sandboxMergeRes.merged ? `已合入沙盒线 ${sandboxBranch}` : '等待人工 Merge';
     ideaRecord.prUrl = prUrl;
     ideaRecord.prNumber = prNumber;
     ideaRecord.branch = branchName;
     ideaRecord.draft = isDraft;
+    ideaRecord.mergedIntoSandbox = Boolean(sandboxMergeRes.merged);
+    ideaRecord.rollupPrUrl = rollupRes?.prUrl || null;
     ideaRecord.blockedReason = null;
     ideaRecord.questionsForUser = [];
     pushTimeline(
       ideaStorePath,
       ideaRecord,
       '流水线交付',
-      'pr_ready',
-      stackedOntoExistingPr ? `已叠加推送至 PR #${prNumber || ''} (${prUrl})` : `已创建 PR #${prNumber || ''} (${prUrl})`,
+      ideaRecord.stage,
+      sandboxMergeRes.merged
+        ? `PR #${prNumber || ''} 已合入沙盒线 ${sandboxBranch}（未改动 ${defaultBranch}）`
+        : stackedOntoExistingPr
+          ? `已叠加推送至 PR #${prNumber || ''} (${prUrl})`
+          : `已创建 PR #${prNumber || ''} (${prUrl})`,
     );
-    return { ok: true, prUrl, prNumber, branch: branchName, draft: isDraft, stackedOntoExistingPr };
+    return {
+      ok: true,
+      prUrl,
+      prNumber,
+      branch: branchName,
+      draft: isDraft,
+      stackedOntoExistingPr,
+      mergedIntoSandbox: Boolean(sandboxMergeRes.merged),
+      rollupPrUrl: rollupRes?.prUrl || null,
+    };
   } catch (err) {
+    const safeMsg = redactSecrets(String(err.message || err).slice(0, 400));
     blockIdea({
       config,
       repoCfg,
@@ -1864,9 +2025,9 @@ export async function runDevAndCodeReviewRelay({
       ideaStorePath,
       ideaRecord,
       role: ideaRecord.activeRole || 'AI 3/4 执行阶段',
-      reason: String(err.message || err).slice(0, 400),
+      reason: safeMsg,
     });
-    return { ok: false, error: err.message };
+    return { ok: false, error: safeMsg };
   } finally {
     if (wtPath) {
       teardownWorktreeFn(repoCfg, wtPath, bootstrapState);
@@ -2028,7 +2189,12 @@ export async function runIdeaPipeline({ config, ideaRecord, dirs, model = null, 
 
     appendLog(dirs.logs, {
       timestamp: new Date().toISOString(),
-      status: ideaRecord.stage === 'pr_ready' ? 'idea_pr_ready' : 'idea_blocked',
+      status:
+        ideaRecord.stage === 'pr_ready'
+          ? 'idea_pr_ready'
+          : ideaRecord.stage === 'sandbox_merged'
+            ? 'idea_sandbox_merged'
+            : 'idea_blocked',
       ideaId: ideaRecord.id,
       repo: ideaRecord.repo,
       issueNumber: ideaRecord.issueNumber,
@@ -2217,7 +2383,7 @@ if (isEntryPoint) {
       effort: opts.effort || config.defaultEffort || null,
     });
     console.log(JSON.stringify(result, null, 2));
-    process.exitCode = result.stage === 'pr_ready' ? 0 : 2;
+    process.exitCode = result.stage === 'pr_ready' || result.stage === 'sandbox_merged' ? 0 : 2;
   })().catch((err) => {
     console.error(`[idea-pipeline] ${err?.stack || err}`);
     process.exitCode = 1;

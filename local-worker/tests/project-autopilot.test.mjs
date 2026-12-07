@@ -220,6 +220,10 @@ test('runAutopilotOnce converts Draft for issue-enabled repo, keeps Draft for ha
       discoverReposFn: async () => ({ repos: REPOS }),
       syncProjectFn: async () => ({ syncedCount: 0 }),
       loadProjectMetaFn: () => projectMeta,
+      ensureFreeLlmHealthFn: async () => ({ ok: true, startedNow: false, modelCount: 2, error: null }),
+      runMicroBenchmarkFn: async () => ({ ok: true, tested: [] }),
+      scanBabysitFn: () => [],
+      runScoutFn: async () => ({ ok: true, ran: 0, results: [] }),
       convertDraftFn: ({ itemId, repoSlug }) => {
         calls.push({ op: 'convert', itemId, repoSlug });
         return { itemId, issueId: 'IS_55', number: 55, url: 'https://github.com/qiezixin-peng/fanqie-collector/issues/55' };
@@ -270,6 +274,31 @@ test('runAutopilotOnce converts Draft for issue-enabled repo, keeps Draft for ha
     assert.equal(logLines.length, 1);
     assert.equal(logLines[0].status, 'completed');
     assert.equal(logLines[0].processedCount, 2);
+
+    // Idle tick triggers PR babysitter & round-robin proactive scout
+    let scoutCalled = 0;
+    let bsCalled = 0;
+    const idleRes = await runAutopilotOnce(CONFIG, {
+      baseDir: tmp,
+      maxItems: 2,
+      discoverReposFn: async () => ({ repos: REPOS }),
+      syncProjectFn: async () => ({ syncedCount: 0 }),
+      loadProjectMetaFn: () => ({ id: 'PROJ_1', url: 'https://github.com/users/qiezixin-peng/projects/1', items: [], itemsByContentId: new Map() }),
+      ensureFreeLlmHealthFn: async () => ({ ok: true, startedNow: false, modelCount: 3, error: null }),
+      runMicroBenchmarkFn: async () => ({ ok: true, tested: [] }),
+      scanBabysitFn: () => {
+        bsCalled += 1;
+        return [];
+      },
+      runScoutFn: async () => {
+        scoutCalled += 1;
+        return { ok: true, evaluated: 1, ran: 1, results: [] };
+      },
+    });
+    assert.equal(idleRes.ok, true);
+    assert.equal(bsCalled, 1);
+    assert.equal(scoutCalled, 1);
+    assert.equal(idleRes.freePoolHealth.ok, true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

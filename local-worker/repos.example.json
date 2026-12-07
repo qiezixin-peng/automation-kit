@@ -42,7 +42,9 @@
       "apiKeyEnv": "FREELLMAPI_KEY",
       "model": "auto:smart",
       "enabled": false,
-      "isFreePool": true
+      "isFreePool": true,
+      "autoStart": false,
+      "autoStartExe": "C:/path/to/FreeLLMAPI.exe"
     }
   },
   "roleRouting": {
@@ -83,8 +85,12 @@
   "pipeline": {
     "maxSpecRounds": 2,
     "maxFixRounds": 2,
-    "maxReviewRounds": 2,
-    "autoMerge": false
+    "maxReviewRounds": 4,
+    "autoMerge": false,
+    "modelRanker": {
+      "minScoreFloor": 70,
+      "benchmarkTtlHours": 24
+    }
   },
   "repos": [
     {
@@ -95,6 +101,13 @@
       "aliases": ["example-python", "python示例"],
       "modes": ["plan", "implement"],
       "bootstrap": "python-venv-overlay",
+      "autonomyMode": "sandbox",
+      "sandboxBranch": "ai/dev",
+      "proactiveScout": true,
+      "prBabysitter": true,
+      "scoutIntervalHours": 6,
+      "maxOpenAiPrs": 2,
+      "maxSandboxAheadCommits": 10,
       "enabled": true
     },
     {

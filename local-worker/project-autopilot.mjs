@@ -14,6 +14,14 @@ import {
 } from './idea-pipeline.mjs';
 import { notifyIfBlocked } from './notifier.mjs';
 import {
+  DEFAULT_BENCHMARK_TTL_MS,
+  ensureFreeLlmApiHealthy,
+  loadLeaderboard,
+  runLiveMicroBenchmark,
+} from './model-ranker.mjs';
+import { recordBabysitOutcome, scanBabysitWorkItems } from './pr-babysitter.mjs';
+import { runProactiveScoutPass } from './proactive-scout.mjs';
+import {
   convertDraftItemToRepoIssue,
   deriveProjectStage,
   loadProjectMetadata,
@@ -208,7 +216,7 @@ export async function resolveDraftTargetRepo(
       ``,
       `If one repository clearly matches, return JSON: {"repo":"owner/repo","confidence":"high","reason":"..."}. Otherwise return {"repo":null,"confidence":"low","reason":"..."}.`,
     ].join('\n');
-    const cRes = await councilFn({ config, model: 'auto:smart', prompt, timeoutMs: 25000 });
+    const cRes = await councilFn({ config, prompt, strictTopTier: true, timeoutMs: 25000 });
     const guessedSlug = String(cRes?.verdict?.repo || '').trim().toLowerCase();
     const guessedConf = String(cRes?.verdict?.confidence || '').toLowerCase();
     if (guessedSlug && guessedConf === 'high') {
@@ -328,6 +336,9 @@ export function selectActionableProjectItems(
           continue;
         }
         if (status === 'Todo') {
+          if (tracked.syncedBlockedStatus === false) {
+            continue;
+          }
           resumes.push({
             kind: 'resume',
             item,
@@ -348,7 +359,7 @@ export function selectActionableProjectItems(
         }
         const currentHash = hashDraftCard(item.title, item.body || '');
         const bodyEdited = Boolean(tracked.blockedBodyHash && currentHash !== tracked.blockedBodyHash);
-        if (bodyEdited || status === 'Todo') {
+        if (bodyEdited || (status === 'Todo' && tracked.syncedBlockedStatus !== false)) {
           resumes.push({
             kind: 'resume',
             item,
@@ -370,7 +381,7 @@ export function selectActionableProjectItems(
       if (item.repo && item.number && openPrIssueNumbers.has(`${item.repo.toLowerCase()}#${item.number}`)) {
         continue;
       }
-      if (tracked && (tracked.stage === 'pr_ready' || tracked.stage === 'in_progress')) {
+      if (tracked && (tracked.stage === 'pr_ready' || tracked.stage === 'sandbox_merged' || tracked.stage === 'in_progress')) {
         continue;
       }
       if (!issueRepoCfg || !issueRepoCfg.canDevelop || issueRepoCfg.canPush === false || issueRepoCfg.isArchived) {
@@ -384,7 +395,7 @@ export function selectActionableProjectItems(
       if (tracked && tracked.stage === 'blocked' && tracked.blockedBodyHash === hashDraftCard(item.title, item.body || '')) {
         continue;
       }
-      if (tracked && tracked.stage === 'pr_ready') {
+      if (tracked && (tracked.stage === 'pr_ready' || tracked.stage === 'sandbox_merged')) {
         continue;
       }
       todos.push({ kind: 'todo', item, tracked, clarification: '' });
@@ -404,6 +415,7 @@ export async function runAutopilotOnce(
     maxItems = 2,
     dryRun = false,
     skipSync = false,
+    forceScout = false,
     discoverReposFn = discoverAllRepos,
     syncProjectFn = syncAllReposToProject,
     loadProjectMetaFn = loadProjectMetadata,
@@ -414,6 +426,10 @@ export async function runAutopilotOnce(
     resolveDraftRepoFn = resolveDraftTargetRepo,
     runIdeaPipelineFn = runIdeaPipeline,
     notifyFn = notifyIfBlocked,
+    ensureFreeLlmHealthFn = ensureFreeLlmApiHealthy,
+    runMicroBenchmarkFn = runLiveMicroBenchmark,
+    scanBabysitFn = scanBabysitWorkItems,
+    runScoutFn = runProactiveScoutPass,
   } = {},
 ) {
   const stateDir = path.join(baseDir, '.state');
@@ -452,6 +468,32 @@ export async function runAutopilotOnce(
     const discovery = await discoverReposFn(config, { baseDir });
     const discoveredRepos = discovery?.repos || config?.repos || [];
     const fullConfig = { ...config, repos: discoveredRepos };
+
+    let freePoolHealth = { ok: false, startedNow: false, modelCount: 0, error: 'skipped_in_dry_run' };
+    let benchmarkSummary = null;
+    if (!dryRun) {
+      try {
+        freePoolHealth = await ensureFreeLlmHealthFn(fullConfig, { stateDir: dirs.state });
+      } catch (healthErr) {
+        freePoolHealth = { ok: false, startedNow: false, modelCount: 0, error: String(healthErr?.message || healthErr) };
+      }
+
+      if (freePoolHealth.ok) {
+        try {
+          const boardPath = path.join(dirs.state, 'model-leaderboard.json');
+          const board = loadLeaderboard(boardPath);
+          const ttlHours = Number(fullConfig.pipeline?.modelRanker?.benchmarkTtlHours || 0);
+          const effectiveTtlMs = ttlHours > 0 ? ttlHours * 3600 * 1000 : board.ttlMs || DEFAULT_BENCHMARK_TTL_MS;
+          const lastBenchIso = board.lastBenchmarkedAt || board.updatedAt;
+          const benchAgeMs = lastBenchIso ? Date.now() - (Date.parse(lastBenchIso) || 0) : Infinity;
+          if (!lastBenchIso || Object.keys(board.models || {}).length === 0 || benchAgeMs > effectiveTtlMs) {
+            benchmarkSummary = await runMicroBenchmarkFn(fullConfig, { statePath: boardPath, maxProbes: 4 });
+          }
+        } catch (benchErr) {
+          benchmarkSummary = { ok: false, error: String(benchErr?.message || benchErr).slice(0, 300) };
+        }
+      }
+    }
 
     let syncSummary = null;
     let syncWarning = null;
@@ -732,11 +774,35 @@ export async function runAutopilotOnce(
       } catch (itemErr) {
         const msg = String(itemErr?.message || itemErr).slice(0, 400);
         console.warn(`[project-autopilot] Failed processing item ${activeItemId}: ${msg}`);
+        let syncedBlockedStatus = false;
+        try {
+          if (activeDraftId) {
+            const errBody = buildUpdatedDraftBody(rawDraftBody, `### ⚠️ Blocked（执行异常）\n\n${msg}`);
+            updateDraftFn({
+              projectMeta,
+              itemId: activeItemId,
+              draftIssueId: activeDraftId,
+              body: errBody,
+              statusName: 'Blocked',
+            });
+            syncedBlockedStatus = true;
+          } else {
+            setProjectFieldsFn({
+              projectMeta,
+              itemId: activeItemId,
+              statusName: 'Blocked',
+            });
+            syncedBlockedStatus = true;
+          }
+        } catch {
+          syncedBlockedStatus = false;
+        }
         autopilotState.items[activeItemId] = {
           ...(tracked || {}),
           itemId: activeItemId,
           repo: repoCfg?.repo || tracked?.repo || null,
           stage: 'blocked',
+          syncedBlockedStatus,
           issueNumber,
           draftIssueId: activeDraftId,
           blockedAt: new Date().toISOString(),
@@ -748,14 +814,135 @@ export async function runAutopilotOnce(
       }
     }
 
+    const babysitterActions = [];
+    if (processed.length < maxItems) {
+      try {
+        const babysitItems = scanBabysitFn(fullConfig, discoveredRepos, {
+          stateDir: dirs.state,
+          maxItems: Math.max(1, maxItems - processed.length),
+        });
+        for (const workItem of Array.isArray(babysitItems) ? babysitItems : []) {
+          const { repoCfg, pr, health, statePath } = workItem;
+          try {
+            const babysitRecord = {
+              id: crypto.randomUUID(),
+              repo: repoCfg.repo,
+              rawIdea: `自动维护 PR #${pr.number} (${pr.title})：${health.reason}`,
+              clarification: health.clarification || '',
+              branchMode: 'stack',
+              targetBranch: pr.headRefName,
+              branchDecision: {
+                action: 'stack',
+                targetBranch: pr.headRefName,
+                routedBy: 'babysitter',
+                reason: health.reason,
+              },
+              branchDecisionResolved: true,
+              routeCandidates: [],
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              stage: 'queued',
+              currentStep: 0,
+              activeRole: 'PR 保姆自动自愈',
+              issuesDisabled: true,
+              prNumber: pr.number,
+              prUrl: pr.url,
+              branch: pr.headRefName,
+              spec: {
+                decision: 'READY',
+                title: pr.title || `fix(pr-#${pr.number}): resolve PR check/comment`,
+                issueType: 'type:chore',
+                priority: 'priority:p2',
+                problem: health.reason,
+                proposedSolution: health.clarification || health.reason,
+                targetFiles: [],
+                acceptanceCriteria: ['Existing CI / verification passes completely on updated PR branch'],
+              },
+              modelTrace: {},
+              timeline: [],
+              repoMeta: { ...repoCfg },
+            };
+            const res = await runIdeaPipelineFn({
+              config: fullConfig,
+              ideaRecord: babysitRecord,
+              dirs,
+              effort: fullConfig.defaultEffort || null,
+              lockAlreadyHeld: true,
+            });
+            let postWatermark = Number(health.newWatermarkId || 0);
+            try {
+              const latestPrComments = fetchCommentsFn(repoCfg.repo, pr.number) || [];
+              postWatermark = latestPrComments.reduce((acc, c) => Math.max(acc, Number(c?.id || 0)), postWatermark);
+            } catch {
+              // Non-fatal.
+            }
+            recordBabysitOutcome(statePath, repoCfg.repo, pr.number, {
+              headSha: health.headSha,
+              watermarkId: postWatermark,
+              reason: health.reason,
+              resetAttempts: res.stage === 'sandbox_merged',
+            });
+            babysitterActions.push({
+              repo: repoCfg.repo,
+              prNumber: pr.number,
+              kind: health.kind,
+              stage: res.stage,
+            });
+            processed.push({
+              itemId: `babysit:${repoCfg.repo}#${pr.number}`,
+              ideaId: res.id,
+              repo: repoCfg.repo,
+              stage: res.stage,
+              prUrl: res.prUrl || pr.url || null,
+            });
+          } catch (singleBsErr) {
+            recordBabysitOutcome(statePath, repoCfg.repo, pr.number, {
+              headSha: health.headSha,
+              watermarkId: health.newWatermarkId,
+              reason: String(singleBsErr?.message || singleBsErr).slice(0, 150),
+              resetAttempts: false,
+            });
+            babysitterActions.push({
+              repo: repoCfg.repo,
+              prNumber: pr.number,
+              kind: health.kind,
+              ok: false,
+              error: String(singleBsErr?.message || singleBsErr).slice(0, 200),
+            });
+          }
+        }
+      } catch (bsErr) {
+        babysitterActions.push({ ok: false, error: String(bsErr?.message || bsErr).slice(0, 300) });
+      }
+    }
+
+    let scoutSummary = null;
+    if ((processed.length === 0 || forceScout) && freePoolHealth.ok) {
+      try {
+        scoutSummary = await runScoutFn(fullConfig, discoveredRepos, {
+          dirs,
+          boardMeta: projectMeta,
+          force: Boolean(forceScout),
+          dryRun: false,
+          maxReposPerTick: 1,
+        });
+      } catch (scoutErr) {
+        scoutSummary = { ok: false, error: String(scoutErr?.message || scoutErr).slice(0, 300) };
+      }
+    }
+
     const result = {
       ok: true,
       status: 'completed',
       totalRepos: discoveredRepos.length,
+      freePoolHealth,
+      benchmarkSummary,
       syncWarning,
       syncSummary,
       resumesFound: resumes.length,
       todosFound: todos.length,
+      babysitterActions,
+      scoutSummary,
       processed,
     };
     appendAutopilotLog(dirs.logs, {
@@ -764,10 +951,13 @@ export async function runAutopilotOnce(
       dryRun: false,
       durationMs: Date.now() - startedAtMs,
       totalRepos: discoveredRepos.length,
+      freePoolHealth,
       syncWarning,
       syncSummary,
       resumesFound: resumes.length,
       todosFound: todos.length,
+      babysitterCount: babysitterActions.length,
+      scoutRan: scoutSummary?.ran ?? 0,
       processedCount: processed.length,
       processed,
     });
@@ -793,6 +983,7 @@ function parseCliArgs(argv) {
     once: true,
     dryRun: false,
     skipSync: false,
+    forceScout: false,
     maxItems: 2,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -800,6 +991,7 @@ function parseCliArgs(argv) {
     if (arg === '--once') opts.once = true;
     else if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--skip-sync') opts.skipSync = true;
+    else if (arg === '--scout-now') opts.forceScout = true;
     else if (arg === '--max-items' && i + 1 < argv.length) {
       i += 1;
       opts.maxItems = Math.max(1, Number.parseInt(argv[i], 10) || 2);
@@ -834,6 +1026,7 @@ if (isEntryPoint) {
       maxItems: opts.maxItems,
       dryRun: opts.dryRun,
       skipSync: opts.skipSync,
+      forceScout: opts.forceScout,
     });
     console.log(JSON.stringify(summary, null, 2));
   })().catch((err) => {

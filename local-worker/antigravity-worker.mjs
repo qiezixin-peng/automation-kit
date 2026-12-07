@@ -22,8 +22,30 @@ const PRIORITY_RANK = new Map([
   ['priority:p2', 2],
 ]);
 
-const SENSITIVE_NAME_RE = /(^|\/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]+)?|credentials[^/]*|[^/]*\.(?:pem|key|p12|pfx|jks|keystore))$/i;
+const SENSITIVE_NAME_RE =
+  /(^|\/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]+)?|credentials[^/]*|repos\.local\.json|\.npmrc|\.pypirc|id_(?:rsa|ed25519|ecdsa)(?:\.pub)?|[^/]*secret[^/]*|[^/]*\.(?:pem|key|p12|pfx|jks|keystore))$/i;
 const TRANSIENT_TRANSPORT_RE = /\b(?:EOF|ECONNRESET|ETIMEDOUT|502|503)\b|connection reset|TLS handshake|deadline exceeded|temporary failure|socket hang up/i;
+
+/**
+ * Scrub common credential/token patterns (GitHub, OpenAI/FreeLLMAPI keys, Bearer headers) before logging or posting externally.
+ */
+export function redactSecrets(text, extraSecrets = []) {
+  let out = String(text || '');
+  if (!out) return '';
+  for (const rawSecret of extraSecrets || []) {
+    const s = String(rawSecret || '').trim();
+    if (s.length >= 6) {
+      out = out.split(s).join('***REDACTED***');
+    }
+  }
+  out = out
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}\b/g, '***REDACTED***')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{12,}\b/g, '***REDACTED***')
+    .replace(/\bfreellmapi-[A-Za-z0-9_-]{8,}\b/gi, '***REDACTED***')
+    .replace(/\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{12,}\b/g, '***REDACTED***')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***REDACTED***');
+  return out;
+}
 
 function sleepSyncMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -142,7 +164,7 @@ export function runCommand(bin, args = [], options = {}) {
   }
 
   if (!allowFailure && !result.ok) {
-    const detail = [result.error, result.stderr.trim(), result.stdout.trim()].filter(Boolean).join('\n');
+    const detail = redactSecrets([result.error, result.stderr.trim(), result.stdout.trim()].filter(Boolean).join('\n'));
     throw new Error(`Command failed (${bin} ${args.join(' ')}): exit=${result.exitCode}\n${detail.slice(0, 2000)}`);
   }
   return result;
@@ -197,8 +219,13 @@ export function acquireLock(lockPath, { pidAliveFn = isPidAlive, currentPid = pr
         }
       }
       if (!stale) {
-        const holder = fs.readFileSync(lockPath, 'utf8').trim();
-        throw new Error(`Worker lock active at ${lockPath}: ${holder}`);
+        try {
+          const holder = fs.readFileSync(lockPath, 'utf8').trim();
+          throw new Error(`Worker lock active at ${lockPath}: ${holder}`);
+        } catch (readErr) {
+          if (readErr?.code === 'ENOENT') continue;
+          throw readErr;
+        }
       }
       fs.rmSync(lockPath, { force: true });
     }
@@ -409,7 +436,11 @@ export function isTransientAgyError(parsed, stderr = '') {
  */
 export function buildWorktreeSlug(repoFullName, issueNumber) {
   const safeRepo = String(repoFullName).replace(/[^a-zA-Z0-9._-]+/g, '-').toLowerCase();
-  return `${safeRepo}-issue-${issueNumber}`;
+  const safeIssue = String(issueNumber ?? 'tmp')
+    .replace(/\.\.+/g, '-')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'tmp';
+  return `${safeRepo}-issue-${safeIssue}`;
 }
 
 /**
@@ -639,41 +670,45 @@ export function postIssueComment(repo, issueNumber, tmpDir, bodyText) {
 
 function createJunction(linkPath, targetPath, createdJunctions) {
   if (!fs.existsSync(targetPath) || fs.existsSync(linkPath)) return;
-  runCommand('cmd.exe', ['/d', '/c', 'mklink', '/J', linkPath, targetPath]);
+  fs.mkdirSync(path.dirname(linkPath), { recursive: true });
+  fs.symlinkSync(targetPath, linkPath, 'junction');
   createdJunctions.push(linkPath);
 }
 
-export function bootstrapWorktree(repoCfg, wtPath) {
+export function bootstrapWorktree(repoCfg, wtPath, bootstrapState = { createdJunctions: [], createdVenvDir: null }) {
   const strategy = repoCfg.bootstrap || 'none';
-  const createdJunctions = [];
-  let createdVenvDir = null;
+  if (!Array.isArray(bootstrapState.createdJunctions)) bootstrapState.createdJunctions = [];
+  if (bootstrapState.createdVenvDir === undefined) bootstrapState.createdVenvDir = null;
+  const createdJunctions = bootstrapState.createdJunctions;
 
   if (strategy === 'python-venv-overlay') {
     const mainVenv = path.join(repoCfg.localPath, '.venv');
     const mainPy = path.join(mainVenv, 'Scripts', 'python.exe');
     const wtVenv = path.join(wtPath, '.venv');
-    if (!fs.existsSync(mainPy)) {
-      throw new Error(`Main repo .venv python not found: ${mainPy}`);
-    }
-    runCommand(mainPy, ['-m', 'venv', '--without-pip', wtVenv], { cwd: wtPath, timeoutMs: 120000 });
-    createdVenvDir = wtVenv;
+    if (fs.existsSync(mainPy)) {
+      runCommand(mainPy, ['-m', 'venv', '--without-pip', wtVenv], { cwd: wtPath, timeoutMs: 120000 });
+      bootstrapState.createdVenvDir = wtVenv;
 
-    const pthPath = path.join(wtVenv, 'Lib', 'site-packages', '_worktree_overlay.pth');
-    const wtSrc = path.join(wtPath, 'src');
-    const mainSite = path.join(mainVenv, 'Lib', 'site-packages');
-    const entries = [fs.existsSync(wtSrc) ? wtSrc : wtPath, mainSite];
-    fs.writeFileSync(pthPath, `${entries.join('\n')}\n`, 'utf8');
+      const pthPath = path.join(wtVenv, 'Lib', 'site-packages', '_worktree_overlay.pth');
+      const wtSrc = path.join(wtPath, 'src');
+      const mainSite = path.join(mainVenv, 'Lib', 'site-packages');
+      const entries = [fs.existsSync(wtSrc) ? wtSrc : wtPath, mainSite];
+      fs.writeFileSync(pthPath, `${entries.join('\n')}\n`, 'utf8');
 
-    const mainRuff = path.join(mainVenv, 'Scripts', 'ruff.exe');
-    if (fs.existsSync(mainRuff)) {
-      fs.copyFileSync(mainRuff, path.join(wtVenv, 'Scripts', 'ruff.exe'));
+      const mainRuff = path.join(mainVenv, 'Scripts', 'ruff.exe');
+      if (fs.existsSync(mainRuff)) {
+        fs.copyFileSync(mainRuff, path.join(wtVenv, 'Scripts', 'ruff.exe'));
+      }
+    } else if (fs.existsSync(path.join(wtPath, 'uv.lock'))) {
+      runCommand('uv', ['sync', '--frozen', '--extra', 'dev'], { cwd: wtPath, timeoutMs: 300000, allowFailure: true });
+      bootstrapState.createdVenvDir = fs.existsSync(wtVenv) ? wtVenv : null;
     }
   } else if (strategy === 'uv-sync') {
     const uvArgs = Array.isArray(repoCfg.uvArgs)
       ? repoCfg.uvArgs
       : ['sync', '--frozen', '--extra', 'dev'];
     runCommand('uv', uvArgs, { cwd: wtPath, timeoutMs: 300000 });
-    createdVenvDir = path.join(wtPath, '.venv');
+    bootstrapState.createdVenvDir = path.join(wtPath, '.venv');
   } else if (strategy === 'node-junction') {
     const mainNm = path.join(repoCfg.localPath, 'node_modules');
     const wtNm = path.join(wtPath, 'node_modules');
@@ -694,7 +729,7 @@ export function bootstrapWorktree(repoCfg, wtPath) {
     }
   }
 
-  return { createdJunctions, createdVenvDir };
+  return bootstrapState;
 }
 
 export function cleanupBootstrapArtifacts(wtPath, bootstrapState) {
@@ -702,7 +737,7 @@ export function cleanupBootstrapArtifacts(wtPath, bootstrapState) {
     if (!fs.existsSync(linkPath)) continue;
     const stat = fs.lstatSync(linkPath);
     if (stat.isSymbolicLink()) {
-      runCommand('cmd.exe', ['/d', '/c', 'rmdir', linkPath], { allowFailure: true });
+      fs.rmdirSync(linkPath);
     }
   }
   if (bootstrapState.createdVenvDir && fs.existsSync(bootstrapState.createdVenvDir)) {
@@ -722,10 +757,14 @@ export function cleanupBootstrapArtifacts(wtPath, bootstrapState) {
  * Return true if `branchName` names a protected mainline branch (`main`, `master`, or `defaultBranch`).
  */
 export function isProtectedBranchName(branchName, defaultBranch = 'main') {
-  const clean = String(branchName || '').trim().toLowerCase();
+  const clean = String(branchName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^refs\/heads\//, '')
+    .replace(/^origin\//, '');
   if (!clean) return true;
   const def = String(defaultBranch || 'main').trim().toLowerCase();
-  return clean === 'main' || clean === 'master' || clean === def;
+  return clean === 'main' || clean === 'master' || clean === def || clean === 'head' || clean === '@';
 }
 
 /**
@@ -733,15 +772,40 @@ export function isProtectedBranchName(branchName, defaultBranch = 'main') {
  */
 export function isSafeTargetBranchName(branchName, defaultBranch = 'main') {
   const raw = String(branchName || '').trim();
+  if (!raw || raw.length > 120) return false;
+  if (/^(?:refs\/|origin\/|head$)/i.test(raw)) return false;
   if (isProtectedBranchName(raw, defaultBranch)) return false;
-  if (!/^[a-zA-Z0-9._/-]{1,120}$/.test(raw)) return false;
-  if (raw.includes('..') || raw.startsWith('/') || raw.endsWith('/') || raw.startsWith('-') || raw.endsWith('-')) {
+  if (!/^[a-zA-Z0-9._/-]+$/.test(raw)) return false;
+  if (
+    raw.includes('..') ||
+    raw.includes('//') ||
+    raw.includes('/.') ||
+    raw.includes('@{') ||
+    raw.startsWith('/') ||
+    raw.endsWith('/') ||
+    raw.startsWith('-') ||
+    raw.endsWith('-') ||
+    raw.endsWith('.') ||
+    /\.lock$/i.test(raw)
+  ) {
     return false;
   }
   return true;
 }
 
-export function setupWorktree(repoCfg, worktreesDir, issueNumber, mode, { targetBranch = null } = {}) {
+function addSafeWorktreeBranch(localPath, wtPath, branchName, remoteRef) {
+  const localExists = runCommand('git', ['-C', localPath, 'show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], {
+    allowFailure: true,
+  }).ok;
+  if (localExists) {
+    // Avoid overwriting existing unpushed local branches in repoCfg.localPath; push explicitly via HEAD:refs/heads/<branchName>.
+    runCommand('git', ['-C', localPath, 'worktree', 'add', '--detach', wtPath, remoteRef]);
+    return;
+  }
+  runCommand('git', ['-C', localPath, 'worktree', 'add', '-b', branchName, wtPath, remoteRef]);
+}
+
+export function setupWorktree(repoCfg, worktreesDir, issueNumber, mode, { targetBranch = null, baseBranch = null } = {}) {
   const defaultBranch = repoCfg.defaultBranch || 'main';
   runCommand('git', ['-C', repoCfg.localPath, 'fetch', 'origin', '--prune'], { timeoutMs: 120000 });
   fs.mkdirSync(worktreesDir, { recursive: true });
@@ -765,18 +829,30 @@ export function setupWorktree(repoCfg, worktreesDir, issueNumber, mode, { target
     }
     if (mode === 'plan') {
       runCommand('git', ['-C', repoCfg.localPath, 'worktree', 'add', '--detach', wtPath, `origin/${cleanTarget}`]);
-      return { wtPath, branchName: cleanTarget, defaultBranch, isStacked: true };
+      return { wtPath, branchName: cleanTarget, defaultBranch, baseBranch: cleanTarget, isStacked: true };
     }
-    runCommand('git', ['-C', repoCfg.localPath, 'worktree', 'add', '-B', cleanTarget, wtPath, `origin/${cleanTarget}`]);
-    return { wtPath, branchName: cleanTarget, defaultBranch, isStacked: true };
+    addSafeWorktreeBranch(repoCfg.localPath, wtPath, cleanTarget, `origin/${cleanTarget}`);
+    return { wtPath, branchName: cleanTarget, defaultBranch, baseBranch: cleanTarget, isStacked: true };
+  }
+
+  let effectiveBase = defaultBranch;
+  if (baseBranch && isSafeTargetBranchName(baseBranch, defaultBranch)) {
+    const baseExists = runCommand(
+      'git',
+      ['-C', repoCfg.localPath, 'ls-remote', '--exit-code', '--heads', 'origin', String(baseBranch).trim()],
+      { allowFailure: true },
+    );
+    if (baseExists.ok) {
+      effectiveBase = String(baseBranch).trim();
+    }
   }
 
   if (mode === 'plan') {
-    runCommand('git', ['-C', repoCfg.localPath, 'worktree', 'add', '--detach', wtPath, `origin/${defaultBranch}`]);
-    return { wtPath, branchName: null, defaultBranch, isStacked: false };
+    runCommand('git', ['-C', repoCfg.localPath, 'worktree', 'add', '--detach', wtPath, `origin/${effectiveBase}`]);
+    return { wtPath, branchName: null, defaultBranch, baseBranch: effectiveBase, isStacked: false };
   }
 
-  const rawRef = String(issueNumber || 'tmp').trim();
+  const rawRef = String(issueNumber || 'tmp').trim().replace(/[^a-zA-Z0-9._-]+/g, '-');
   const branchPrefix = /^idea-/i.test(rawRef) ? `ai/${rawRef}` : `ai/issue-${rawRef}`;
   let branchName = branchPrefix;
   const remoteBranchExists = runCommand(
@@ -788,8 +864,8 @@ export function setupWorktree(repoCfg, worktreesDir, issueNumber, mode, { target
     branchName = `${branchPrefix}-${stamp}`;
   }
 
-  runCommand('git', ['-C', repoCfg.localPath, 'worktree', 'add', '-B', branchName, wtPath, `origin/${defaultBranch}`]);
-  return { wtPath, branchName, defaultBranch, isStacked: false };
+  addSafeWorktreeBranch(repoCfg.localPath, wtPath, branchName, `origin/${effectiveBase}`);
+  return { wtPath, branchName, defaultBranch, baseBranch: effectiveBase, isStacked: false };
 }
 
 export function teardownWorktree(repoCfg, wtPath, bootstrapState) {
@@ -911,16 +987,26 @@ export function verifyWorktree(config, repoCfg, wtPath) {
   };
 }
 
-export function getChangedFiles(wtPath) {
-  const res = runCommand('git', ['-C', wtPath, 'status', '--porcelain=v1', '-uall']);
-  const files = [];
+export function getChangedFiles(wtPath, { baseRef = null } = {}) {
+  const res = runCommand('git', ['-C', wtPath, '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-uall']);
+  const fileSet = new Set();
   for (const line of res.stdout.split(/\r?\n/)) {
     if (!line.trim()) continue;
     const rawPath = line.slice(3).trim();
     const finalPath = rawPath.includes(' -> ') ? rawPath.split(' -> ').at(-1) : rawPath;
-    files.push(finalPath.replace(/^"(.*)"$/, '$1'));
+    const clean = finalPath.replace(/^"(.*)"$/, '$1');
+    if (clean) fileSet.add(clean);
   }
-  return files;
+  if (baseRef) {
+    const committed = runCommand('git', ['-C', wtPath, '-c', 'core.quotepath=false', 'diff', '--name-only', baseRef], {
+      allowFailure: true,
+    });
+    for (const line of String(committed.stdout || '').split(/\r?\n/)) {
+      const clean = line.trim();
+      if (clean) fileSet.add(clean);
+    }
+  }
+  return [...fileSet];
 }
 
 export function trySyncProjectStatus(config, repoCfg, nodeId, statusName, labels = []) {
@@ -953,19 +1039,29 @@ export function formatMentionPrefix(config) {
 
 function handleBlockedTransition({ config, repoCfg, dirs, issue, existingLabels, reason, bodyText }) {
   const repo = repoCfg.repo;
-  editIssueLabels(repo, issue.number, {
-    remove: ['status:in-progress'],
-    add: ['status:blocked'],
-    existingLabels: ['status:in-progress'],
-  });
+  const safeReason = redactSecrets(reason);
+  const safeBody = redactSecrets(bodyText);
+  try {
+    editIssueLabels(repo, issue.number, {
+      remove: ['status:in-progress'],
+      add: ['status:blocked'],
+      existingLabels: ['status:in-progress'],
+    });
+  } catch (lblErr) {
+    console.warn(`[worker] Non-fatal blocked label error on ${repo}#${issue.number}: ${lblErr?.message || lblErr}`);
+  }
   trySyncProjectStatus(config, repoCfg, issue.node_id, 'Blocked', existingLabels);
-  postIssueComment(repo, issue.number, dirs.tmp, `${formatMentionPrefix(config)}${bodyText}`);
+  try {
+    postIssueComment(repo, issue.number, dirs.tmp, `${formatMentionPrefix(config)}${safeBody}`);
+  } catch (cmtErr) {
+    console.warn(`[worker] Non-fatal blocked comment error on ${repo}#${issue.number}: ${cmtErr?.message || cmtErr}`);
+  }
   notifyIfBlocked(config, dirs.state, {
     eventType: 'blocked',
     repo,
     issueNumber: issue.number,
     title: issue.title,
-    reason,
+    reason: safeReason,
     url: issue.html_url,
   });
 }
@@ -1101,14 +1197,37 @@ async function handleImplementIssue(config, opts, item, dirs) {
   trySyncProjectStatus(config, repoCfg, issue.node_id, 'In Progress', existingLabels);
 
   let wtPath = null;
-  let bootstrapState = { createdJunctions: [], createdVenvDir: null };
+  const bootstrapState = { createdJunctions: [], createdVenvDir: null };
 
   try {
-    const setup = setupWorktree(repoCfg, dirs.worktrees, issue.number, 'implement');
+    const sandboxBase =
+      repoCfg.autonomyMode === 'sandbox' && isSafeTargetBranchName(repoCfg.sandboxBranch || 'ai/dev', repoCfg.defaultBranch || 'main')
+        ? String(repoCfg.sandboxBranch || 'ai/dev').trim()
+        : null;
+    if (sandboxBase) {
+      runCommand('git', ['-C', repoCfg.localPath, 'fetch', 'origin', repoCfg.defaultBranch || 'main', '--prune'], {
+        timeoutMs: 60000,
+      });
+      const sbRemote = runCommand('git', ['-C', repoCfg.localPath, 'ls-remote', '--exit-code', '--heads', 'origin', sandboxBase], {
+        allowFailure: true,
+      });
+      if (!sbRemote.ok) {
+        runCommand('git', [
+          '-C',
+          repoCfg.localPath,
+          'push',
+          'origin',
+          `refs/remotes/origin/${repoCfg.defaultBranch || 'main'}:refs/heads/${sandboxBase}`,
+        ]);
+      }
+    }
+    const setup = setupWorktree(repoCfg, dirs.worktrees, issue.number, 'implement', { baseBranch: sandboxBase });
     wtPath = setup.wtPath;
     const branchName = setup.branchName;
     const defaultBranch = setup.defaultBranch;
-    bootstrapState = bootstrapWorktree(repoCfg, wtPath);
+    const prBaseBranch = sandboxBase || defaultBranch;
+    const initialHeadSha = runCommand('git', ['-C', wtPath, 'rev-parse', 'HEAD']).stdout.trim();
+    bootstrapWorktree(repoCfg, wtPath, bootstrapState);
     const hasAeg = fs.existsSync(path.join(wtPath, '.engineering-guard'));
     const comments = ghJson(['api', '--paginate', '--slurp', `repos/${repo}/issues/${issue.number}/comments?per_page=100`]).flat();
     const maxFixRounds = config.maxFixRounds ?? 2;
@@ -1183,7 +1302,7 @@ async function handleImplementIssue(config, opts, item, dirs) {
 
     cleanupBootstrapArtifacts(wtPath, bootstrapState);
     runCommand('git', ['-C', wtPath, 'update-index', '-q', '--refresh'], { allowFailure: true });
-    const changedFiles = getChangedFiles(wtPath);
+    const changedFiles = getChangedFiles(wtPath, { baseRef: initialHeadSha });
     const sensitiveHits = changedFiles.filter(isSensitivePath);
 
     let blockReason = null;
@@ -1208,17 +1327,21 @@ async function handleImplementIssue(config, opts, item, dirs) {
       return { repo, issue: issue.number, action: 'implement', status: 'blocked', provider: agyRes.providerId, rounds: round };
     }
 
-    if (isProtectedBranchName(branchName, defaultBranch)) {
+    if (!isSafeTargetBranchName(branchName, defaultBranch)) {
       throw new Error(`安全拦截：严禁直接推送到受保护主线分支 ${branchName}`);
     }
-    runCommand('git', ['-C', wtPath, 'add', '-A']);
+    const uncommittedNow = getChangedFiles(wtPath);
+    if (uncommittedNow.length > 0) {
+      runCommand('git', ['-C', wtPath, 'add', '-A']);
+      const cleanTitle = String(issue.title || `Issue #${issue.number}`).replace(/[\r\n]+/g, ' ').trim();
+      const commitMsg = `ai(issue-#${issue.number}): ${cleanTitle.slice(0, 72)}`;
+      runCommand('git', ['-C', wtPath, 'commit', '-m', commitMsg]);
+    }
+    runCommand('git', ['-C', wtPath, 'push', '-u', 'origin', `HEAD:refs/heads/${branchName}`], { timeoutMs: 120000 });
     const cleanTitle = String(issue.title || `Issue #${issue.number}`).replace(/[\r\n]+/g, ' ').trim();
-    const commitMsg = `ai(issue-#${issue.number}): ${cleanTitle.slice(0, 72)}`;
-    runCommand('git', ['-C', wtPath, 'commit', '-m', commitMsg]);
-    runCommand('git', ['-C', wtPath, 'push', '-u', 'origin', branchName], { timeoutMs: 120000 });
 
     const isDraft = Boolean(verifyRes.aeg?.requireApproval);
-    const prBody = [
+    const prBody = redactSecrets([
       `## 关联 Issue`,
       ``,
       `Closes #${issue.number}`,
@@ -1235,7 +1358,7 @@ async function handleImplementIssue(config, opts, item, dirs) {
       `- 自愈重试轮次：\`${round}\``,
       `- Session：\`${agyRes.conversationId || 'N/A'}\``,
       isDraft ? `- ⚠️ AEG 判定 \`require_approval\`，已按规范创建为 Draft PR，请人工重点审阅后决定是否合并。` : '',
-    ].filter(Boolean).join('\n');
+    ].filter(Boolean).join('\n'));
 
     fs.mkdirSync(dirs.tmp, { recursive: true });
     const prBodyFile = path.join(dirs.tmp, `pr-${issue.number}-${Date.now()}.md`);
@@ -1248,7 +1371,7 @@ async function handleImplementIssue(config, opts, item, dirs) {
         '--repo',
         repo,
         '--base',
-        defaultBranch,
+        prBaseBranch,
         '--head',
         branchName,
         '--title',
@@ -1284,13 +1407,13 @@ async function handleImplementIssue(config, opts, item, dirs) {
       repo,
       issue.number,
       dirs.tmp,
-      [
+      redactSecrets([
         `${commentPrefix}✅ 本机 **${engineLabel}** 已在独立 worktree 完成实现并通过独立验证${isDraft ? '（AEG 要求人工审批，已设为 Draft PR）' : ''}。`,
         ``,
         `- **PR 链接**：${prUrl}`,
-        `- **分支**：\`${branchName}\` → \`${defaultBranch}\``,
+        `- **分支**：\`${branchName}\` → \`${prBaseBranch}\``,
         `- **验证结果**：${verifyRes.summaryText}`,
-      ].join('\n'),
+      ].join('\n')),
     );
     if (isDraft) {
       notifyIfBlocked(config, dirs.state, {
