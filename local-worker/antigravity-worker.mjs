@@ -743,7 +743,15 @@ export function cleanupBootstrapArtifacts(wtPath, bootstrapState) {
     if (!fs.existsSync(linkPath)) continue;
     const stat = fs.lstatSync(linkPath);
     if (stat.isSymbolicLink()) {
-      fs.rmdirSync(linkPath);
+      if (process.platform === 'win32') {
+        try {
+          fs.rmdirSync(linkPath);
+        } catch {
+          fs.unlinkSync(linkPath);
+        }
+      } else {
+        fs.unlinkSync(linkPath);
+      }
     }
   }
   if (bootstrapState.createdVenvDir && fs.existsSync(bootstrapState.createdVenvDir)) {
