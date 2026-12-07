@@ -9,8 +9,10 @@ import {
   discoverAllRepos,
   ensureLocalRepoClone,
   isBackupLikeRepoName,
+  loadActiveDevRepos,
   mergeDiscoveredRepos,
   parseGitHubRepoFromRemoteUrl,
+  saveActiveDevRepos,
   scanLocalGitClones,
 } from '../repo-discovery.mjs';
 
@@ -329,6 +331,91 @@ test('discoverAllRepos persists GitHub cache, falls back on transient fetch erro
     assert.equal(onlineWithForeignClone.length, githubRepos.length);
     assert.equal(onlineWithForeignClone.some((r) => r.repo === 'DIYgod/RSSHub'), false);
     assert.equal(onlineWithForeignClone.some((r) => r.repo === 'qiezixin-peng/standalone-repo'), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('mergeDiscoveredRepos and discoverAllRepos auto-promote active T3 threads and fresh owned repos to dev with sandbox defaults', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'active-dev-promo-'));
+  const activeDevPath = path.join(tmpRoot, '.state', 'active-dev-repos.json');
+  const nowMs = Date.parse('2026-12-07T09:00:00Z');
+  try {
+    const config = {
+      allowedActor: 'qiezixin-peng',
+      autoDiscover: { enabled: true, includeCollaborator: false, includeForks: false, includeArchived: false },
+      repos: [
+        { repo: 'qiezixin-peng/OmniSearch', stage: 'maintenance', modes: ['plan', 'implement'], enabled: true },
+      ],
+    };
+    const githubRepos = [
+      {
+        full_name: 'qiezixin-peng/OmniSearch',
+        owner: { login: 'qiezixin-peng' },
+        default_branch: 'main',
+        archived: false,
+        fork: false,
+        permissions: { push: true },
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-12-06T00:00:00Z',
+      },
+      {
+        full_name: 'qiezixin-peng/brand-new-app',
+        owner: { login: 'qiezixin-peng' },
+        default_branch: 'main',
+        archived: false,
+        fork: false,
+        permissions: { push: true },
+        created_at: '2026-12-06T12:00:00Z',
+        updated_at: '2026-12-06T12:00:00Z',
+      },
+    ];
+
+    saveActiveDevRepos(activeDevPath, {
+      updatedAt: '2026-12-07T09:00:00Z',
+      handoffEnabledSince: '2026-12-07T08:00:00Z',
+      repos: {
+        'qiezixin-peng/omnisearch': { repo: 'qiezixin-peng/OmniSearch', source: 't3', threadKeys: ['t1'], lastActiveAt: '2026-12-07T09:00:00Z' },
+      },
+    });
+
+    const loadedActive = loadActiveDevRepos(activeDevPath);
+    const merged = mergeDiscoveredRepos(config, githubRepos, new Map(), {
+      managedReposDir: path.join(tmpRoot, '.repos'),
+      activeDevRepos: loadedActive,
+      nowMs,
+    });
+    const omni = merged.find((r) => r.repo === 'qiezixin-peng/OmniSearch');
+    const fresh = merged.find((r) => r.repo === 'qiezixin-peng/brand-new-app');
+    assert.equal(omni.stage, 'dev');
+    assert.equal(omni.autonomyMode, 'sandbox');
+    assert.equal(omni.sandboxBranch, 'ai/dev');
+    assert.equal(omni.useIsolatedClone, true);
+    assert.equal(omni.prBabysitter, true);
+    assert.equal(Boolean(omni.proactiveScout), false);
+
+    assert.equal(fresh.stage, 'dev');
+    assert.equal(fresh.promotedBy, 'fresh_repo');
+    assert.equal(fresh.autonomyMode, 'sandbox');
+    assert.equal(fresh.useIsolatedClone, true);
+
+    const disc1 = await discoverAllRepos(config, {
+      baseDir: tmpRoot,
+      ghFetchReposFn: async () => ({ ok: true, repos: githubRepos, error: null }),
+    });
+    assert.equal(disc1.repos.find((r) => r.repo === 'qiezixin-peng/OmniSearch')?.stage, 'dev');
+
+    // Clearing active-dev-repos reverts explicit maintenance repo cleanly
+    saveActiveDevRepos(activeDevPath, {
+      updatedAt: '2026-12-07T09:10:00Z',
+      handoffEnabledSince: '2026-12-07T08:00:00Z',
+      repos: {},
+    });
+    const disc2 = await discoverAllRepos(config, {
+      baseDir: tmpRoot,
+      ghFetchReposFn: async () => ({ ok: true, repos: githubRepos, error: null }),
+    });
+    assert.equal(disc2.repos.find((r) => r.repo === 'qiezixin-peng/OmniSearch')?.stage, 'maintenance');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

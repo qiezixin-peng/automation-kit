@@ -10,6 +10,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const DEFAULT_DISCOVERY_TTL_MS = 300_000;
+const DEFAULT_FRESH_REPO_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 const SKIP_SCAN_DIRS = new Set([
   '临时文件',
   'tmp',
@@ -29,6 +30,66 @@ const SKIP_SCAN_DIRS = new Set([
 const GITHUB_SLUG_RE = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/;
 
 const discoveryCache = new Map();
+
+/**
+ * Load persisted active-development repository overrides (`.state/active-dev-repos.json`).
+ */
+export function loadActiveDevRepos(filePath) {
+  const empty = { updatedAt: null, handoffEnabledSince: null, repos: {} };
+  if (!filePath || !fs.existsSync(filePath)) return empty;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (parsed && typeof parsed === 'object') {
+      return {
+        updatedAt: parsed.updatedAt || null,
+        handoffEnabledSince: parsed.handoffEnabledSince || null,
+        repos: parsed.repos && typeof parsed.repos === 'object' ? parsed.repos : {},
+      };
+    }
+  } catch {
+    // Fall back cleanly.
+  }
+  return empty;
+}
+
+/**
+ * Persist active-development repository overrides atomically via temp file + rename.
+ */
+export function saveActiveDevRepos(filePath, data = {}) {
+  if (!filePath) return;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const payload = {
+    updatedAt: data?.updatedAt || new Date().toISOString(),
+    handoffEnabledSince: data?.handoffEnabledSince || null,
+    repos: data?.repos && typeof data.repos === 'object' ? data.repos : {},
+  };
+  const tmpFile = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), 'utf8');
+  fs.renameSync(tmpFile, filePath);
+}
+
+function applyActiveDevPromotion(
+  entry,
+  { hasActiveT3Thread = false, isFreshNewOwnedRepo = false, isOwner = true, isCollaborator = false, isBackup = false, isArchived = false } = {},
+) {
+  if (!entry || isArchived || isBackup) return entry;
+  if (entry.enabled === false || entry.dashboardOnly === true || entry.readOnly === true) return entry;
+  if (!hasActiveT3Thread && !isFreshNewOwnedRepo) return entry;
+
+  if (entry.stage !== 'infra') {
+    entry.stage = 'dev';
+  }
+  entry.promotedBy = hasActiveT3Thread ? 't3_active' : 'fresh_repo';
+  if (isOwner && !isCollaborator && entry.canPush !== false) {
+    entry.autonomyMode = entry.autonomyMode || 'sandbox';
+    entry.sandboxBranch = entry.sandboxBranch || 'ai/dev';
+    entry.useIsolatedClone = true;
+    if (entry.prBabysitter === undefined) {
+      entry.prBabysitter = true;
+    }
+  }
+  return entry;
+}
 
 /**
  * Parse a GitHub `owner/repo` slug from an HTTPS or SSH remote URL, returning null for non-GitHub URLs.
@@ -172,9 +233,11 @@ export function mergeDiscoveredRepos(
   config,
   githubRepos = [],
   localCloneMap = new Map(),
-  { managedReposDir = path.join(__dirname, '.repos') } = {},
+  { managedReposDir = path.join(__dirname, '.repos'), activeDevRepos = null, nowMs = Date.now() } = {},
 ) {
   const autoCfg = normalizeAutoDiscoverConfig(config);
+  const activeDevMap =
+    activeDevRepos && typeof activeDevRepos.repos === 'object' ? activeDevRepos.repos : activeDevRepos || {};
   const allowedActor = String(config?.allowedActor || 'qiezixin-peng').trim().toLowerCase();
   const explicitRepos = Array.isArray(config?.repos) ? config.repos : [];
   const overrideMap = new Map();
@@ -272,6 +335,25 @@ export function mergeDiscoveredRepos(
           openIssuesHint: Number(ghRepo.open_issues_count ?? 0),
         };
 
+    const createdMs = Date.parse(ghRepo.created_at || '') || 0;
+    const hasActiveT3Thread = Boolean(activeDevMap[key]);
+    const isFreshNewOwnedRepo = Boolean(
+      !override &&
+        isOwner &&
+        !isFork &&
+        !isBackup &&
+        !isArchived &&
+        createdMs > 0 &&
+        nowMs - createdMs <= DEFAULT_FRESH_REPO_AGE_MS,
+    );
+    applyActiveDevPromotion(entry, {
+      hasActiveT3Thread,
+      isFreshNewOwnedRepo,
+      isOwner,
+      isCollaborator,
+      isBackup,
+      isArchived,
+    });
     entry.canDevelop = computeCanDevelop(entry);
     merged.set(key, entry);
   }
@@ -283,7 +365,9 @@ export function mergeDiscoveredRepos(
 
     const shortName = explicit.repo.split('/').pop();
     const owner = explicit.repo.split('/')[0];
-    const isCollaborator = explicit.isCollaborator ?? (owner.toLowerCase() !== allowedActor);
+    const isOwner = owner.toLowerCase() === allowedActor;
+    const isCollaborator = explicit.isCollaborator ?? !isOwner;
+    const isBackup = isBackupLikeRepoName(shortName);
     const managedPath = path.join(managedReposDir, explicit.repo.replace('/', '--'));
     const hasManagedClone = fs.existsSync(path.join(managedPath, '.git'));
     const localPath = explicit.localPath || localCloneMap.get(key)?.localPath || (hasManagedClone ? managedPath : '');
@@ -305,6 +389,14 @@ export function mergeDiscoveredRepos(
         explicit.useIsolatedClone || isCollaborator || shortName.toLowerCase() === 'automation-kit',
       ),
     };
+    applyActiveDevPromotion(entry, {
+      hasActiveT3Thread: Boolean(activeDevMap[key]),
+      isFreshNewOwnedRepo: false,
+      isOwner,
+      isCollaborator,
+      isBackup,
+      isArchived: Boolean(explicit.isArchived),
+    });
     entry.canDevelop = computeCanDevelop(entry);
     merged.set(key, entry);
   }
@@ -319,6 +411,7 @@ export function mergeDiscoveredRepos(
       const isOwner = owner.toLowerCase() === allowedActor;
       if (!isOwner) continue;
 
+      const isBackup = isBackupLikeRepoName(shortName);
       const managedPath = path.join(managedReposDir, fullName.replace('/', '--'));
       const localPath = String(localEntry?.localPath || '').trim();
       const hasLocalClone = Boolean(localPath && fs.existsSync(localPath));
@@ -328,7 +421,7 @@ export function mergeDiscoveredRepos(
         owner,
         localPath,
         defaultBranch: 'main',
-        stage: isBackupLikeRepoName(shortName) ? 'backup' : 'dev',
+        stage: isBackup ? 'backup' : 'dev',
         modes: ['plan', 'implement'],
         bootstrap: 'none',
         enabled: true,
@@ -347,6 +440,14 @@ export function mergeDiscoveredRepos(
         updatedAt: '',
         openIssuesHint: 0,
       };
+      applyActiveDevPromotion(entry, {
+        hasActiveT3Thread: Boolean(activeDevMap[key]),
+        isFreshNewOwnedRepo: false,
+        isOwner: true,
+        isCollaborator: false,
+        isBackup,
+        isArchived: false,
+      });
       entry.canDevelop = computeCanDevelop(entry);
       merged.set(key, entry);
     }
@@ -475,14 +576,18 @@ export async function discoverAllRepos(
     forceRefresh = false,
     baseDir = __dirname,
     cacheFilePath = null,
+    activeDevPath = null,
     ghFetchReposFn = null,
     runCommandFn = runCommand,
   } = {},
 ) {
+  const effectiveActiveDevPath = activeDevPath || path.join(baseDir, '.state', 'active-dev-repos.json');
+  const activeDevRepos = loadActiveDevRepos(effectiveActiveDevPath);
   const autoCfg = normalizeAutoDiscoverConfig(config, baseDir);
   if (!autoCfg.enabled) {
     const staticMerged = mergeDiscoveredRepos(config, [], new Map(), {
       managedReposDir: autoCfg.managedReposDir,
+      activeDevRepos,
     });
     return {
       repos: staticMerged,
@@ -495,6 +600,8 @@ export async function discoverAllRepos(
     roots: autoCfg.scanRoots,
     managed: autoCfg.managedReposDir,
     explicitCount: (config?.repos || []).length,
+    activeDevUpdatedAt: activeDevRepos.updatedAt || '',
+    activeDevKeys: Object.keys(activeDevRepos.repos || {}).sort(),
   });
 
   if (!forceRefresh && !ghFetchReposFn) {
@@ -525,6 +632,7 @@ export async function discoverAllRepos(
   const localCloneMap = scanLocalGitClones(autoCfg.scanRoots, { maxDepth: 3, runCommandFn });
   const repos = mergeDiscoveredRepos(config, effectiveGithubRepos, localCloneMap, {
     managedReposDir: autoCfg.managedReposDir,
+    activeDevRepos,
   });
   const result = {
     repos,

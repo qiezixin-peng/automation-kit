@@ -303,3 +303,107 @@ test('runAutopilotOnce converts Draft for issue-enabled repo, keeps Draft for ha
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('T3 handoff-ready Draft cards are consumed on existing branch without duplicate Issues or double runs, and notify on completion', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'autopilot-t3-'));
+  try {
+    const metaPayload = Buffer.from(
+      JSON.stringify({
+        threadKey: 'env-mac:t-99',
+        repo: 'qiezixin-peng/fanqie-collector',
+        runId: 'run-mac-99',
+        branchName: 'feat/mac-start',
+        envLabel: 'workhorse-macpro',
+      }),
+      'utf8',
+    ).toString('base64');
+
+    const handoffCard = {
+      id: 'IT_T3_READY',
+      itemType: 'DRAFT_ISSUE',
+      draftIssueId: 'DI_T3_READY',
+      creatorLogin: 'qiezixin-peng',
+      currentStatus: 'Todo',
+      title: '[T3 · fanqie-collector] 继续补充 CLI 导出',
+      body: `### 🎯 当前目标\n补充 JSON 导出\n### ✅ 已完成（请勿重复开发）\n- CLI 参数\n### 📋 待继续完成\n- [ ] 写入导出函数\n\n<!-- t3-thread:env-mac:t-99 -->\n<!-- t3-handoff:ready -->\n<!-- t3-handoff-meta:${metaPayload} -->`,
+    };
+    const displayOnlyT3Card = {
+      id: 'IT_T3_DISPLAY',
+      itemType: 'DRAFT_ISSUE',
+      draftIssueId: 'DI_T3_DISPLAY',
+      creatorLogin: 'qiezixin-peng',
+      currentStatus: 'Todo',
+      title: '[T3] 历史展示卡',
+      body: '仅展示进度\n<!-- t3-thread:legacy-1 -->',
+    };
+
+    const projectMeta = {
+      id: 'PROJ_1',
+      url: 'https://github.com/users/qiezixin-peng/projects/1',
+      items: [handoffCard, displayOnlyT3Card],
+      itemsByContentId: new Map(),
+    };
+
+    const sel1 = selectActionableProjectItems(projectMeta, { config: CONFIG, discoveredRepos: REPOS });
+    assert.deepEqual(
+      sel1.todos.map((t) => t.item.id),
+      ['IT_T3_READY'],
+    );
+
+    let convertCalls = 0;
+    const notifications = [];
+    const capturedRecords = [];
+
+    const runRes = await runAutopilotOnce(CONFIG, {
+      baseDir: tmp,
+      maxItems: 2,
+      discoverReposFn: async () => ({ repos: REPOS }),
+      syncProjectFn: async () => ({ syncedCount: 0 }),
+      loadProjectMetaFn: () => projectMeta,
+      ensureFreeLlmHealthFn: async () => ({ ok: true, startedNow: false, modelCount: 2, error: null }),
+      runMicroBenchmarkFn: async () => ({ ok: true, tested: [] }),
+      scanBabysitFn: () => [],
+      runScoutFn: async () => ({ ok: true, ran: 0, results: [] }),
+      convertDraftFn: () => {
+        convertCalls += 1;
+        return {};
+      },
+      updateDraftFn: () => true,
+      notifyFn: (_cfg, _stateDir, payload) => notifications.push(payload),
+      runIdeaPipelineFn: async ({ ideaRecord }) => {
+        capturedRecords.push(ideaRecord);
+        return {
+          ...ideaRecord,
+          stage: 'sandbox_merged',
+          prNumber: 77,
+          prUrl: 'https://github.com/qiezixin-peng/fanqie-collector/pull/77',
+          rollupPrUrl: 'https://github.com/qiezixin-peng/fanqie-collector/pull/80',
+        };
+      },
+    });
+
+    assert.equal(runRes.ok, true);
+    assert.equal(convertCalls, 0);
+    assert.equal(capturedRecords.length, 1);
+    assert.equal(capturedRecords[0].issuesDisabled, true);
+    assert.equal(capturedRecords[0].branchMode, 'stack');
+    assert.equal(capturedRecords[0].targetBranch, 'feat/mac-start');
+    assert.match(capturedRecords[0].clarification, /严禁重复开发已完成部分/);
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].eventType, 'handoff_done');
+    assert.equal(notifications[0].issueNumber, 77);
+
+    // Same runId must NOT re-trigger even if item stays Todo on board briefly
+    const savedState = JSON.parse(fs.readFileSync(path.join(tmp, '.state', 'autopilot-state.json'), 'utf8'));
+    assert.equal(savedState.items.IT_T3_READY.t3HandoffThreadKey, 'env-mac:t-99');
+    assert.equal(savedState.items.IT_T3_READY.t3HandoffRunId, 'run-mac-99');
+    const sel2 = selectActionableProjectItems(projectMeta, {
+      config: CONFIG,
+      discoveredRepos: REPOS,
+      autopilotState: savedState,
+    });
+    assert.equal(sel2.todos.length, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

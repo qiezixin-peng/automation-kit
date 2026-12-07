@@ -1,12 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import {
+  DEFAULT_HANDOFF_IDLE_MS,
+  buildThreadKey,
   deriveT3CardStatus,
+  deriveT3HandoffDecision,
   extractRepoForT3Thread,
+  isHandoffReadyT3Card,
+  parseT3HandoffMeta,
   selectSyncableT3Threads,
   syncT3ThreadsToProject,
 } from '../t3-board-sync.mjs';
+import { loadActiveDevRepos } from '../repo-discovery.mjs';
 
 const NOW_MS = Date.parse('2026-12-02T10:00:00Z');
 
@@ -202,4 +211,184 @@ test('syncT3ThreadsToProject creates, updates, archives settled threads, and syn
   assert.equal(calls.some((c) => c.op === 'updateDraft' && c.itemId === 'ITEM_OLD' && c.statusName === 'Done'), true);
   assert.equal(calls.some((c) => c.op === 'archive' && c.itemId === 'ITEM_OLD'), true);
   assert.equal(calls.some((c) => c.op === 'syncPr' && c.contentNodeId === 'PR_NODE_2' && c.statusName === 'Waiting Review'), true);
+});
+
+test('cross-device T3 handoff decision, secret redaction, 20m grace, unpushed block, historical cutoff, and active-dev promotion work safely', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't3-handoff-'));
+  const tNow = Date.parse('2026-12-07T09:00:00Z');
+  const enabledSince = '2026-12-07T08:00:00Z';
+  const enabledSinceMs = Date.parse(enabledSince);
+  try {
+    // 1. Grace window (< 20m idle) keeps In Progress
+    const graceDec = deriveT3HandoffDecision({
+      thread: { threadId: 't-grace', environmentId: 'mac1', status: 'completed', latestRunId: 'r1', updatedAt: new Date(tNow - 5 * 60_000).toISOString() },
+      matchedRepo: 'qiezixin-peng/new-app',
+      assessment: { goalCompleted: false, remainingTasks: ['finish cli'], hasUnpushedLocalWork: false },
+      handoffEnabledSinceMs: enabledSinceMs,
+      nowMs: tNow,
+      idleMs: DEFAULT_HANDOFF_IDLE_MS,
+    });
+    assert.equal(graceDec.mode, 'grace_wait');
+    assert.equal(graceDec.status, 'In Progress');
+    assert.equal(graceDec.activeDev, true);
+
+    // 2. Idle >= 20m with remaining tasks & clean push triggers handoff_ready -> Todo
+    const readyDec = deriveT3HandoffDecision({
+      thread: { threadId: 't-ready', environmentId: 'mac1', status: 'completed', latestRunId: 'r2', updatedAt: new Date(tNow - 25 * 60_000).toISOString() },
+      matchedRepo: 'qiezixin-peng/new-app',
+      assessment: { goalCompleted: false, remainingTasks: ['finish cli'], hasUnpushedLocalWork: false },
+      handoffEnabledSinceMs: enabledSinceMs,
+      nowMs: tNow,
+    });
+    assert.equal(readyDec.mode, 'handoff_ready');
+    assert.equal(readyDec.status, 'Todo');
+    assert.equal(readyDec.handoffMarker, 'ready');
+
+    // 3. Same runId already claimed by autopilot preserves existing autopilot status
+    const ownedDec = deriveT3HandoffDecision({
+      thread: { threadId: 't-ready', environmentId: 'mac1', status: 'completed', latestRunId: 'r2', updatedAt: new Date(tNow - 25 * 60_000).toISOString() },
+      matchedRepo: 'qiezixin-peng/new-app',
+      assessment: { goalCompleted: false, remainingTasks: ['finish cli'] },
+      handoffEnabledSinceMs: enabledSinceMs,
+      autopilotHandled: { t3HandoffRunId: 'r2', stage: 'pr_ready' },
+      nowMs: tNow,
+    });
+    assert.equal(ownedDec.mode, 'autopilot_owned');
+    assert.equal(ownedDec.preserveExistingCard, true);
+
+    // 4. Historical pre-cutoff thread stays read-only (never takes over)
+    const oldDec = deriveT3HandoffDecision({
+      thread: { threadId: 't-old', status: 'completed', latestRunId: 'r0', updatedAt: '2026-12-07T07:00:00Z' },
+      matchedRepo: 'qiezixin-peng/old-app',
+      assessment: { goalCompleted: false, remainingTasks: ['old pending'] },
+      handoffEnabledSinceMs: enabledSinceMs,
+      nowMs: tNow,
+    });
+    assert.equal(oldDec.mode, 'historical_readonly');
+
+    // 5. Full syncT3ThreadsToProject test across ready + unpushed + completed + historical cards
+    const added = [];
+    const notified = [];
+    const mockOps = {
+      loadProjectMetadata: () => ({
+        id: 'PROJ_1',
+        url: 'https://github.com/users/qiezixin-peng/projects/1',
+        items: [],
+        itemsByContentId: new Map(),
+      }),
+      addProjectDraftIssue: (args) => {
+        added.push(args);
+        return { itemId: `IT_${added.length}`, draftIssueId: `DI_${added.length}` };
+      },
+      updateProjectDraftIssue: () => true,
+      archiveProjectItem: () => true,
+      unarchiveProjectItem: () => true,
+      syncItemToProject: () => 'IT_PR',
+    };
+
+    const macThreads = [
+      {
+        threadId: 't-mac-ready',
+        environmentId: 'env-macpro',
+        projectId: 'p-mac',
+        title: '开发跨平台采集 CLI',
+        status: 'completed',
+        latestRunId: 'run-mac-2',
+        updatedAt: new Date(tNow - 30 * 60_000).toISOString(),
+      },
+      {
+        threadId: 't-mac-unpushed',
+        environmentId: 'env-macpro',
+        projectId: 'p-mac2',
+        title: '重构导出器',
+        status: 'interrupted',
+        latestRunId: 'run-mac-3',
+        updatedAt: new Date(tNow - 35 * 60_000).toISOString(),
+      },
+      {
+        threadId: 't-local-done',
+        projectId: 'p-omni',
+        title: '修完文档',
+        status: 'completed',
+        latestRunId: 'run-local-1',
+        updatedAt: new Date(tNow - 40 * 60_000).toISOString(),
+      },
+    ];
+    const projects = [
+      { id: 'p-mac', environmentId: 'env-macpro', title: 'new-cli', workspaceRoot: '/home/tyrion/agents/new-cli', repositoryIdentity: null },
+      { id: 'p-mac2', environmentId: 'env-macpro', title: 'OmniSearch', workspaceRoot: '/home/tyrion/OmniSearch', repositoryIdentity: { origin: { displayName: 'qiezixin-peng/OmniSearch' } } },
+      { id: 'p-omni', title: 'OmniSearch', workspaceRoot: 'D:\\三喜\\Agent项目\\OmniSearch', repositoryIdentity: { origin: { displayName: 'qiezixin-peng/OmniSearch' } } },
+    ];
+    const goalAssessments = {
+      'env-macpro:t-mac-ready': {
+        repo: 'qiezixin-peng/new-cli',
+        envLabel: 'workhorse-macpro',
+        branchName: 'feat/cli-init',
+        goalSummary: '构建跨平台采集 CLI（token ghp_secret1234567890abcd）',
+        completedSummary: ['已完成项目脚手架与参数解析'],
+        remainingTasks: ['补充导出口子命令与测试'],
+        goalCompleted: false,
+        hasUnpushedLocalWork: false,
+      },
+      'env-macpro:t-mac-unpushed': {
+        envLabel: 'workhorse-macpro',
+        branchName: 'feat/exporter',
+        goalSummary: '重构导出器',
+        completedSummary: ['拆分接口'],
+        remainingTasks: ['完成 CSV 导出'],
+        goalCompleted: false,
+        hasUnpushedLocalWork: true,
+      },
+      't-local-done': {
+        goalCompleted: true,
+        goalSummary: '更新 README',
+        completedSummary: ['全部更新完毕'],
+        remainingTasks: [],
+        hasUnpushedLocalWork: false,
+      },
+    };
+
+    const res = await syncT3ThreadsToProject({
+      config: { allowedActor: 'qiezixin-peng', project: { owner: 'qiezixin-peng', number: 1 } },
+      threads: macThreads,
+      projects,
+      discoveredRepos: [
+        { repo: 'qiezixin-peng/OmniSearch', shortName: 'OmniSearch', defaultBranch: 'main', stage: 'maintenance' },
+      ],
+      environments: [{ environmentId: 'env-macpro', label: 'workhorse-macpro' }],
+      goalAssessments,
+      handoffEnabledSince: enabledSince,
+      stateDir: tmp,
+      projectOps: mockOps,
+      nowMs: tNow,
+      notifyFn: (_cfg, _dir, payload) => notified.push(payload),
+    });
+
+    assert.equal(res.createdCount, 3);
+    assert.equal(res.handoffReadyCount, 1);
+    assert.equal(res.activeDevChanged, true);
+
+    const readyCard = added.find((c) => c.statusName === 'Todo');
+    assert.ok(readyCard);
+    assert.equal(readyCard.stageName, '开发中');
+    assert.equal(isHandoffReadyT3Card(readyCard.body), true);
+    assert.doesNotMatch(readyCard.body, /ghp_secret/);
+    assert.match(readyCard.body, /\*\*\*REDACTED\*\*\*/);
+    const parsedMeta = parseT3HandoffMeta(readyCard.body);
+    assert.equal(parsedMeta.threadKey, buildThreadKey(macThreads[0]));
+    assert.equal(parsedMeta.repo, 'qiezixin-peng/new-cli');
+    assert.equal(parsedMeta.branchName, 'feat/cli-init');
+    assert.equal(parsedMeta.runId, 'run-mac-2');
+
+    const unpushedCard = added.find((c) => c.statusName === 'Blocked');
+    assert.ok(unpushedCard);
+    assert.match(unpushedCard.body, /t3-handoff:unpushed/);
+    assert.equal(notified.length, 1);
+
+    const activeDev = loadActiveDevRepos(path.join(tmp, 'active-dev-repos.json'));
+    assert.ok(activeDev.repos['qiezixin-peng/new-cli']);
+    assert.ok(activeDev.repos['qiezixin-peng/omnisearch']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

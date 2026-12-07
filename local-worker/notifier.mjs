@@ -3,7 +3,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const DEFAULT_DEDUP_TTL_MS = 24 * 60 * 60 * 1000;
-const NOTIFIABLE_EVENTS = new Set(['blocked', 'require_approval']);
+const NOTIFIABLE_EVENTS = new Set(['blocked', 'require_approval', 'handoff_done']);
 const PS_APP_ID = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';
 
 /**
@@ -41,9 +41,15 @@ export function buildBlockedNotification({
   mentionActor = null,
 }) {
   const repoShort = String(repo || 'repo').split('/').pop();
-  const isApproval = String(eventType).toLowerCase() === 'require_approval';
-  const prefixLabel = isApproval ? '需人工审批' : '受阻需人工决策';
-  const notifyTitle = `[${prefixLabel}] ${repoShort}#${issueNumber}`;
+  const normalizedType = String(eventType).toLowerCase();
+  const prefixLabel =
+    normalizedType === 'require_approval'
+      ? '需人工审批'
+      : normalizedType === 'handoff_done'
+        ? '接力完成'
+        : '受阻需人工决策';
+  const refSuffix = Number(issueNumber) > 0 ? `#${issueNumber}` : '';
+  const notifyTitle = `[${prefixLabel}] ${repoShort}${refSuffix}`;
 
   const cleanIssueTitle = String(title || '').replace(/[\r\n]+/g, ' ').trim();
   const cleanReason = String(reason || '').replace(/[\r\n]+/g, ' ').trim();

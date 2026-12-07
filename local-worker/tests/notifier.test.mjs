@@ -85,3 +85,27 @@ test('notifyIfBlocked short-circuits non-blocked events without touching disk or
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('handoff_done passes shouldNotifyEvent and formats [接力完成] cleanly with optional ref', () => {
+  assert.equal(shouldNotifyEvent('handoff_done', { notifications: { enabled: true } }), true);
+
+  const withoutRef = buildBlockedNotification({
+    repo: 'qiezixin-peng/fanqie-collector',
+    issueNumber: 0,
+    title: '[T3] 支持导出',
+    reason: '已自动接力完成剩余目标并合入 ai/dev 沙盒线',
+    url: 'https://github.com/users/qiezixin-peng/projects/1',
+    eventType: 'handoff_done',
+  });
+  assert.equal(withoutRef.title, '[接力完成] fanqie-collector');
+
+  const withPrRef = buildBlockedNotification({
+    repo: 'qiezixin-peng/fanqie-collector',
+    issueNumber: 12,
+    title: '[T3] 支持导出',
+    reason: '已提 PR',
+    url: 'https://github.com/qiezixin-peng/fanqie-collector/pull/12',
+    eventType: 'handoff_done',
+  });
+  assert.equal(withPrRef.title, '[接力完成] fanqie-collector#12');
+});

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { acquireLock, ghJson, releaseLock } from './antigravity-worker.mjs';
+import { acquireLock, ghJson, isSafeTargetBranchName, releaseLock } from './antigravity-worker.mjs';
 import { callFreePoolJsonMember } from './council-engine.mjs';
 import {
   buildUpdatedDraftBody,
@@ -30,13 +30,15 @@ import {
   updateProjectDraftIssue,
 } from './project-sync.mjs';
 import { discoverAllRepos } from './repo-discovery.mjs';
+import { isHandoffReadyT3Card, parseT3HandoffMeta } from './t3-board-sync.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const DRAFT_STATUS_MARKER = '<!-- autopilot-status -->';
 const AUTOPILOT_BOT_MARKER = '<!-- autopilot-bot -->';
-const INTERNAL_BOARD_CARD_RE = /<!--\s*(?:t3-thread|sync-branch):/;
+const SYNC_BRANCH_CARD_RE = /<!--\s*sync-branch:/;
+const T3_THREAD_CARD_RE = /<!--\s*t3-thread:/;
 const OPT_OUT_LABELS = new Set(['no-ai', 'manual-only', 'status:triage']);
 const OPT_OUT_OR_ACTIVE_LABELS = new Set([
   'no-ai',
@@ -289,7 +291,10 @@ export function selectActionableProjectItems(
     if (!item || item.isArchived) continue;
     if (item.itemType !== 'ISSUE' && item.itemType !== 'DRAFT_ISSUE') continue;
     if (item.itemType === 'ISSUE' && String(item.state || '').toUpperCase() === 'CLOSED') continue;
-    if (INTERNAL_BOARD_CARD_RE.test(String(item.body || ''))) continue;
+    const rawItemBody = String(item.body || '');
+    if (SYNC_BRANCH_CARD_RE.test(rawItemBody)) continue;
+    const isT3Card = T3_THREAD_CARD_RE.test(rawItemBody);
+    const t3HandoffReady = isT3Card && isHandoffReadyT3Card(rawItemBody);
 
     const actorLogin = String(
       item.itemType === 'ISSUE' ? item.authorLogin || '' : item.creatorLogin || '',
@@ -392,10 +397,23 @@ export function selectActionableProjectItems(
     }
 
     if (item.itemType === 'DRAFT_ISSUE') {
+      if (isT3Card && !t3HandoffReady) continue;
+      if (t3HandoffReady) {
+        const meta = parseT3HandoffMeta(rawItemBody);
+        if (
+          tracked &&
+          tracked.t3HandoffRunId &&
+          meta?.runId &&
+          tracked.t3HandoffRunId === meta.runId &&
+          ['pr_ready', 'sandbox_merged', 'in_progress'].includes(tracked.stage)
+        ) {
+          continue;
+        }
+      }
       if (tracked && tracked.stage === 'blocked' && tracked.blockedBodyHash === hashDraftCard(item.title, item.body || '')) {
         continue;
       }
-      if (tracked && (tracked.stage === 'pr_ready' || tracked.stage === 'sandbox_merged')) {
+      if (tracked && (tracked.stage === 'pr_ready' || tracked.stage === 'sandbox_merged') && !t3HandoffReady) {
         continue;
       }
       todos.push({ kind: 'todo', item, tracked, clarification: '' });
@@ -562,9 +580,17 @@ export async function runAutopilotOnce(
       let issueUrl = item.url || tracked?.issueUrl || null;
       let issueNodeId = item.contentId && item.itemType === 'ISSUE' ? item.contentId : tracked?.issueNodeId || null;
       let rawDraftBody = item.itemType === 'DRAFT_ISSUE' ? extractDraftUserText(item.body || '') : '';
+      const t3Meta =
+        item.itemType === 'DRAFT_ISSUE' && isHandoffReadyT3Card(item.body || '') ? parseT3HandoffMeta(item.body || '') : null;
 
       if (item.itemType === 'ISSUE') {
         repoCfg = discoveredRepos.find((r) => r.repo.toLowerCase() === String(item.repo || '').toLowerCase());
+      } else if (t3Meta?.repo) {
+        repoCfg = discoveredRepos.find((r) => r.repo.toLowerCase() === String(t3Meta.repo).toLowerCase()) || null;
+        if (!repoCfg) {
+          const resolved = await resolveDraftRepoFn(item, discoveredRepos, fullConfig);
+          if (resolved.ok) repoCfg = resolved.repoCfg;
+        }
       } else {
         const resolved = await resolveDraftRepoFn(item, discoveredRepos, fullConfig);
         if (!resolved.ok) {
@@ -609,8 +635,8 @@ export async function runAutopilotOnce(
       }
 
       try {
-        // Convert Draft Issue -> real Repo Issue in-place whenever the target repo supports Issues
-        if (item.itemType === 'DRAFT_ISSUE' && repoCfg.hasIssues !== false) {
+        // Convert Draft Issue -> real Repo Issue in-place whenever the target repo supports Issues (never convert synced T3 cards)
+        if (item.itemType === 'DRAFT_ISSUE' && !t3Meta && repoCfg.hasIssues !== false) {
           const converted = convertDraftFn({
             projectMeta,
             itemId: item.id,
@@ -656,12 +682,24 @@ export async function runAutopilotOnce(
           item.itemType === 'DRAFT_ISSUE'
             ? [item.title, rawDraftBody].filter(Boolean).join('\n\n')
             : [item.title, item.body].filter(Boolean).join('\n\n');
+        const handoffPreamble = t3Meta
+          ? '【T3 跨设备自动接力 — 严禁重复开发已完成部分，请直接基于当前仓库代码继续完成「待继续完成」项】'
+          : '';
         const nextClarification =
           prevIdea && item.itemType === 'DRAFT_ISSUE'
-            ? rawDraftBody && rawDraftBody !== prevIdea.rawDraftBody
-              ? rawDraftBody
-              : ''
-            : clarification || '';
+            ? [handoffPreamble, rawDraftBody && rawDraftBody !== prevIdea.rawDraftBody ? rawDraftBody : '']
+                .filter(Boolean)
+                .join('\n\n')
+            : [handoffPreamble, clarification].filter(Boolean).join('\n\n');
+
+        const defaultBranch = repoCfg.defaultBranch || 'main';
+        const sandboxLower = String(repoCfg.sandboxBranch || 'ai/dev').toLowerCase();
+        const t3StackBranch =
+          t3Meta?.branchName &&
+          isSafeTargetBranchName(t3Meta.branchName, defaultBranch) &&
+          String(t3Meta.branchName).toLowerCase() !== sandboxLower
+            ? String(t3Meta.branchName)
+            : null;
 
         const ideaRecord = prevIdea
           ? {
@@ -669,6 +707,15 @@ export async function runAutopilotOnce(
               rawIdea: item.itemType === 'DRAFT_ISSUE' ? userIdeaText : prevIdea.rawIdea,
               stage: 'queued',
               clarification: [prevIdea.clarification, nextClarification].filter(Boolean).join('\n\n'),
+              ...(t3StackBranch
+                ? {
+                    branchMode: 'stack',
+                    targetBranch: t3StackBranch,
+                    branchDecision: { action: 'stack', targetBranch: t3StackBranch, routedBy: 't3_handoff', reason: '延续 T3 原有开发分支' },
+                    branchDecisionResolved: true,
+                    branch: t3StackBranch,
+                  }
+                : {}),
               blockedReason: null,
               questionsForUser: [],
               projectItemId: activeItemId,
@@ -689,27 +736,29 @@ export async function runAutopilotOnce(
               id: crypto.randomUUID(),
               repo: repoCfg.repo,
               rawIdea: userIdeaText,
-              clarification: clarification || '',
-              branchMode: 'auto',
-              targetBranch: null,
-              branchDecision: null,
-              branchDecisionResolved: false,
+              clarification: nextClarification,
+              branchMode: t3StackBranch ? 'stack' : 'auto',
+              targetBranch: t3StackBranch,
+              branchDecision: t3StackBranch
+                ? { action: 'stack', targetBranch: t3StackBranch, routedBy: 't3_handoff', reason: '延续 T3 原有开发分支' }
+                : null,
+              branchDecisionResolved: Boolean(t3StackBranch),
               routeCandidates: [],
               createdAt: new Date().toISOString(),
               updatedAt: new Date().toISOString(),
               stage: 'queued',
               currentStep: 0,
-              activeRole: '已从 Project #1 Todo 认领',
+              activeRole: t3Meta ? '已从 T3 跨设备卡片接力认领' : '已从 Project #1 Todo 认领',
               issueNumber,
               issueUrl,
               issueNodeId,
-              issuesDisabled: repoCfg.hasIssues === false,
+              issuesDisabled: Boolean(t3Meta) || repoCfg.hasIssues === false,
               projectItemId: activeItemId,
               draftIssueId: activeDraftId,
               rawDraftBody,
               prNumber: null,
               prUrl: null,
-              branch: null,
+              branch: t3StackBranch,
               draft: false,
               spec: null,
               specReviewerNotes: null,
@@ -753,6 +802,8 @@ export async function runAutopilotOnce(
           issueUrl: result.issueUrl || null,
           issueNodeId: result.issueNodeId || null,
           draftIssueId: activeDraftId,
+          t3HandoffThreadKey: t3Meta?.threadKey || tracked?.t3HandoffThreadKey || null,
+          t3HandoffRunId: t3Meta?.runId || tracked?.t3HandoffRunId || null,
           blockedAt: result.stage === 'blocked' ? new Date().toISOString() : null,
           blockedCommentWatermarkId,
           blockedBodyHash:
@@ -763,6 +814,20 @@ export async function runAutopilotOnce(
           updatedAt: new Date().toISOString(),
         };
         saveAutopilotState(autopilotStatePath, autopilotState);
+
+        if (t3Meta && (result.stage === 'pr_ready' || result.stage === 'sandbox_merged')) {
+          notifyFn(fullConfig, dirs.state, {
+            eventType: 'handoff_done',
+            repo: repoCfg.repo,
+            issueNumber: result.prNumber || 0,
+            title: item.title,
+            reason:
+              result.stage === 'sandbox_merged'
+                ? '已自动接力完成剩余目标并合入 ai/dev 沙盒线'
+                : '已自动接力完成剩余目标并提交 PR 待审阅',
+            url: result.rollupPrUrl || result.prUrl || projectMeta.url,
+          });
+        }
 
         processed.push({
           itemId: activeItemId,
