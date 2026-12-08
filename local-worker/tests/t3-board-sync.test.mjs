@@ -478,3 +478,61 @@ test('inspectLocalWorkspaceGitState detects real dirty files and unpushed commit
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('selectSyncableT3Threads and syncT3ThreadsToProject exclude third-party mirror/backup repos cleanly', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't3-mirror-excl-'));
+  try {
+    const projects = [
+      {
+        id: 'p-rea',
+        title: 'rea',
+        workspaceRoot: '/tmp/rea',
+        repositoryIdentity: { origin: { displayName: 'qiezixin-peng/rea' } },
+      },
+    ];
+    const threads = [
+      {
+        threadId: 't-rea-clone',
+        projectId: 'p-rea',
+        title: 'Clone morluto/rea mirror',
+        status: 'running',
+        latestRunId: 'r-rea-1',
+        updatedAt: '2026-12-08T08:00:00Z',
+      },
+    ];
+    const discoveredRepos = [
+      { repo: 'qiezixin-peng/rea', shortName: 'rea', stage: 'backup', isThirdPartyMirror: true, projectSync: false, readOnly: true },
+    ];
+
+    const selected = selectSyncableT3Threads(threads, {
+      projectsById: new Map([['p-rea', projects[0]]]),
+      discoveredRepos,
+      nowMs: Date.parse('2026-12-08T08:10:00Z'),
+    });
+    assert.equal(selected.length, 0);
+
+    let addedCount = 0;
+    const syncRes = await syncT3ThreadsToProject({
+      config: { allowedActor: 'qiezixin-peng', project: { owner: 'qiezixin-peng', number: 1 } },
+      threads,
+      projects,
+      discoveredRepos,
+      stateDir: tmp,
+      projectOps: {
+        loadProjectMetadata: () => ({ id: 'PROJ_1', url: 'https://github.com/users/qiezixin-peng/projects/1', items: [], itemsByContentId: new Map() }),
+        addProjectDraftIssue: () => {
+          addedCount += 1;
+          return { itemId: 'IT_X', draftIssueId: 'DI_X' };
+        },
+        updateProjectDraftIssue: () => true,
+        archiveProjectItem: () => true,
+      },
+      nowMs: Date.parse('2026-12-08T08:10:00Z'),
+    });
+    assert.equal(addedCount, 0);
+    assert.equal(syncRes.syncedThreads, 0);
+    assert.deepEqual(syncRes.activeDevRepos, []);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

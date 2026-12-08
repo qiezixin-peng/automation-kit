@@ -9,6 +9,7 @@ import {
   discoverAllRepos,
   ensureLocalRepoClone,
   isBackupLikeRepoName,
+  isThirdPartyMirrorOrBackup,
   loadActiveDevRepos,
   mergeDiscoveredRepos,
   parseGitHubRepoFromRemoteUrl,
@@ -166,8 +167,10 @@ test('mergeDiscoveredRepos and discoverAllRepos classify own dev/cloud, collabor
     assert.equal(tagger.hasLocalClone, false);
     assert.equal(tagger.stage, 'cloud');
 
-    assert.equal(backup.canDevelop, true);
-    assert.equal(backup.readOnly, false);
+    assert.equal(backup.canDevelop, false);
+    assert.equal(backup.readOnly, true);
+    assert.equal(backup.projectSync, false);
+    assert.equal(backup.isThirdPartyMirror, true);
     assert.equal(backup.stage, 'backup');
 
     assert.equal(collab.canDevelop, true);
@@ -190,8 +193,8 @@ test('mergeDiscoveredRepos and discoverAllRepos classify own dev/cloud, collabor
     assert.equal(discovered.meta.enabled, true);
     assert.equal(discovered.meta.githubSynced, true);
     assert.equal(discovered.meta.totalCount, 6);
-    assert.equal(discovered.meta.developableCount, 4);
-    assert.equal(discovered.meta.readOnlyCount, 2);
+    assert.equal(discovered.meta.developableCount, 3);
+    assert.equal(discovered.meta.readOnlyCount, 3);
     assert.equal(discovered.meta.collabCount, 2);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -419,4 +422,54 @@ test('mergeDiscoveredRepos and discoverAllRepos auto-promote active T3 threads a
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('isThirdPartyMirrorOrBackup and mergeDiscoveredRepos exclude cloned/mirrored/forked repos while honoring explicit fork overrides', () => {
+  const nowMs = Date.parse('2026-12-08T08:30:00Z');
+  const recentCreated = new Date(nowMs - 3600_000).toISOString();
+
+  assert.equal(isThirdPartyMirrorOrBackup({ full_name: 'qiezixin-peng/rea', description: 'morluto/rea 的私有备份' }), true);
+  assert.equal(isThirdPartyMirrorOrBackup({ full_name: 'qiezixin-peng/rederive', description: 'Private mirror of https://github.com/EricJujianZou/rederive' }), true);
+  assert.equal(isThirdPartyMirrorOrBackup({ full_name: 'qiezixin-peng/ARTEX', description: 'Original Autumn-27/ARTEX v0.3.15 archive (commit e6ec569)' }), true);
+  assert.equal(isThirdPartyMirrorOrBackup({ full_name: 'qiezixin-peng/some-fork', fork: true, description: 'Random upstream' }), true);
+  assert.equal(isThirdPartyMirrorOrBackup({ full_name: 'qiezixin-peng/custom', topics: ['backup'], description: 'misc' }), true);
+  assert.equal(isThirdPartyMirrorOrBackup({ full_name: 'qiezixin-peng/my-real-tool', fork: false, description: '我自己的命令行工具', topics: ['cli'] }), false);
+
+  const config = {
+    allowedActor: 'qiezixin-peng',
+    autoDiscover: { enabled: true, includeCollaborator: false, includeForks: true, includeArchived: false },
+    repos: [
+      { repo: 'qiezixin-peng/durable-pi', stage: 'maintenance', modes: ['plan', 'implement'], enabled: true },
+    ],
+  };
+
+  const githubRepos = [
+    { full_name: 'qiezixin-peng/rea', owner: { login: 'qiezixin-peng' }, fork: false, archived: false, permissions: { push: true }, description: 'morluto/rea 的私有备份', created_at: recentCreated },
+    { full_name: 'qiezixin-peng/rederive', owner: { login: 'qiezixin-peng' }, fork: false, archived: false, permissions: { push: true }, description: 'Private mirror of https://github.com/EricJujianZou/rederive', created_at: recentCreated },
+    { full_name: 'qiezixin-peng/ARTEX', owner: { login: 'qiezixin-peng' }, fork: false, archived: false, permissions: { push: true }, description: 'Original Autumn-27/ARTEX v0.3.15 archive', created_at: recentCreated },
+    { full_name: 'qiezixin-peng/some-fork', owner: { login: 'qiezixin-peng' }, fork: true, archived: false, permissions: { push: true }, description: 'Upstream fork', created_at: recentCreated },
+    { full_name: 'qiezixin-peng/durable-pi', owner: { login: 'qiezixin-peng' }, fork: true, archived: false, permissions: { push: true }, description: 'Explicit override fork', created_at: '2026-11-19T00:00:00Z' },
+  ];
+
+  const merged = mergeDiscoveredRepos(config, githubRepos, new Map(), {
+    activeDevRepos: {
+      repos: {
+        'qiezixin-peng/rea': { repo: 'qiezixin-peng/rea' },
+      },
+    },
+    nowMs,
+  });
+
+  for (const slug of ['qiezixin-peng/rea', 'qiezixin-peng/rederive', 'qiezixin-peng/ARTEX', 'qiezixin-peng/some-fork']) {
+    const r = merged.find((x) => x.repo === slug);
+    assert.equal(r.stage, 'backup', `${slug} stage`);
+    assert.equal(r.canDevelop, false, `${slug} canDevelop`);
+    assert.equal(r.projectSync, false, `${slug} projectSync`);
+    assert.equal(r.readOnly, true, `${slug} readOnly`);
+    assert.equal(r.isThirdPartyMirror, true, `${slug} isThirdPartyMirror`);
+  }
+
+  const dpi = merged.find((x) => x.repo === 'qiezixin-peng/durable-pi');
+  assert.equal(dpi.canDevelop, true);
+  assert.equal(dpi.stage, 'maintenance');
 });

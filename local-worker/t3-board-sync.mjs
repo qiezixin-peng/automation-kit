@@ -354,6 +354,20 @@ export function deriveT3HandoffDecision({
   };
 }
 
+function isExcludedMirrorRepo(matchedRepo, discoveredRepos = []) {
+  if (!matchedRepo) return false;
+  const found = (discoveredRepos || []).find(
+    (r) => String(r?.repo || '').toLowerCase() === String(matchedRepo).toLowerCase(),
+  );
+  if (!found) return false;
+  return Boolean(
+    found.isThirdPartyMirror === true ||
+      found.stage === 'backup' ||
+      found.projectSync === false ||
+      found.readOnly === true,
+  );
+}
+
 function isScratchOrNonCodeThread(thread, matchedRepo, projectsById) {
   if ((thread.openPullRequestCount || 0) > 0 || matchedRepo) return false;
   const project = thread?.projectId
@@ -400,6 +414,9 @@ export function selectSyncableT3Threads(
 
     const assessment = goalAssessments?.[threadKey] || goalAssessments?.[t.threadId] || null;
     const matchedRepo = extractRepoForT3Thread(t, projectsById, discoveredRepos, assessment);
+    if (!alreadyOnBoard && isExcludedMirrorRepo(matchedRepo, discoveredRepos)) {
+      continue;
+    }
     if (!alreadyOnBoard && isScratchOrNonCodeThread(t, matchedRepo, projectsById)) {
       continue;
     }
@@ -624,6 +641,9 @@ export async function syncT3ThreadsToProject({
   const nextThreadRecords = { ...(handoffState.threads || {}) };
 
   for (const { thread, threadKey, matchedRepo, assessment, status } of syncList) {
+    if (isExcludedMirrorRepo(matchedRepo, discoveredRepos)) {
+      continue;
+    }
     const repoCfg = matchedRepo ? reposBySlug.get(matchedRepo.toLowerCase()) : null;
     const threadProject = thread.projectId
       ? (thread.environmentId && projectsById.get(`${thread.environmentId}:${thread.projectId}`)) ||

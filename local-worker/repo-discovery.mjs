@@ -72,7 +72,7 @@ function applyActiveDevPromotion(
   entry,
   { hasActiveT3Thread = false, isFreshNewOwnedRepo = false, isOwner = true, isCollaborator = false, isBackup = false, isArchived = false } = {},
 ) {
-  if (!entry || isArchived || isBackup) return entry;
+  if (!entry || isArchived || isBackup || entry.isThirdPartyMirror === true || entry.stage === 'backup') return entry;
   if (entry.enabled === false || entry.dashboardOnly === true || entry.readOnly === true) return entry;
   if (!hasActiveT3Thread && !isFreshNewOwnedRepo) return entry;
 
@@ -107,11 +107,43 @@ export function parseGitHubRepoFromRemoteUrl(remoteUrl) {
   return null;
 }
 
+const THIRD_PARTY_BACKUP_DESC_RE =
+  /私有备份|独立备份|源码备份|只读备份|镜像备份|项目备份|\b(?:private\s+mirror|mirror\s+of|source\s+backup|private\s+backup|backup\s+of|upstream\s+archive|v\d[\w.-]*\s+archive|read[- ]?only\s+(?:mirror|backup|clone))\b/i;
+const THIRD_PARTY_BACKUP_TOPICS = new Set([
+  'backup',
+  'mirror',
+  'archive',
+  'third-party-backup',
+  'clone',
+  'readonly-mirror',
+]);
+
 /**
  * Return true if a short repository name represents a mirror/archive/backup repository.
  */
 export function isBackupLikeRepoName(shortName) {
-  return /^(?:backup[-_]|.*[-_]backup$)/i.test(String(shortName || '').trim());
+  return /^(?:backup[-_]|.*[-_]backup$|mirror[-_]|.*[-_]mirror$)/i.test(String(shortName || '').trim());
+}
+
+/**
+ * Return true if a GitHub repository payload is a third-party clone, mirror, archive, or fork
+ * that should never be tracked as the user's own development or maintenance project.
+ */
+export function isThirdPartyMirrorOrBackup(ghRepo) {
+  if (!ghRepo || typeof ghRepo !== 'object') return false;
+  if (ghRepo.fork) return true;
+  const fullName = String(ghRepo.full_name || ghRepo.repo || '').trim();
+  const shortName = String(ghRepo.name || fullName.split('/').pop() || '').trim();
+  if (isBackupLikeRepoName(shortName)) return true;
+
+  const desc = String(ghRepo.description || '').trim();
+  if (desc && THIRD_PARTY_BACKUP_DESC_RE.test(desc)) return true;
+
+  const topics = Array.isArray(ghRepo.topics) ? ghRepo.topics : [];
+  if (topics.some((t) => THIRD_PARTY_BACKUP_TOPICS.has(String(t || '').trim().toLowerCase()))) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -258,6 +290,8 @@ export function mergeDiscoveredRepos(
     const isArchived = Boolean(ghRepo.archived);
     const isFork = Boolean(ghRepo.fork);
     const isBackup = isBackupLikeRepoName(shortName);
+    const isThirdPartyMirror = !override && isThirdPartyMirrorOrBackup(ghRepo);
+    const isMirrorOrBackup = isBackup || isThirdPartyMirror;
 
     if (!override) {
       if (!isOwner && !autoCfg.includeCollaborator) continue;
@@ -277,7 +311,7 @@ export function mergeDiscoveredRepos(
     const useIsolatedClone = Boolean(
       override?.useIsolatedClone || isCollaborator || shortName.toLowerCase() === 'automation-kit',
     );
-    const defaultCanDev = Boolean(!isArchived && canPush);
+    const defaultCanDev = Boolean(!isArchived && canPush && !isMirrorOrBackup);
     const defaultBranch = override?.defaultBranch || ghRepo.default_branch || 'main';
 
     const entry = override
@@ -309,7 +343,7 @@ export function mergeDiscoveredRepos(
           defaultBranch,
           stage: isArchived
             ? 'archived'
-            : isBackup
+            : isMirrorOrBackup
               ? 'backup'
               : isCollaborator
                 ? 'collab'
@@ -321,6 +355,14 @@ export function mergeDiscoveredRepos(
           enabled: defaultCanDev,
           readOnly: !defaultCanDev,
           dashboardOnly: !defaultCanDev,
+          ...(isMirrorOrBackup
+            ? {
+                isThirdPartyMirror: true,
+                projectSync: false,
+                proactiveScout: false,
+                prBabysitter: false,
+              }
+            : { isThirdPartyMirror: false }),
           autoDiscovered: true,
           hasLocalClone,
           cloneTargetDir: managedPath,
@@ -341,7 +383,7 @@ export function mergeDiscoveredRepos(
       !override &&
         isOwner &&
         !isFork &&
-        !isBackup &&
+        !isMirrorOrBackup &&
         !isArchived &&
         createdMs > 0 &&
         nowMs - createdMs <= DEFAULT_FRESH_REPO_AGE_MS,
@@ -351,7 +393,7 @@ export function mergeDiscoveredRepos(
       isFreshNewOwnedRepo,
       isOwner,
       isCollaborator,
-      isBackup,
+      isBackup: isMirrorOrBackup,
       isArchived,
     });
     entry.canDevelop = computeCanDevelop(entry);
@@ -422,11 +464,12 @@ export function mergeDiscoveredRepos(
         localPath,
         defaultBranch: 'main',
         stage: isBackup ? 'backup' : 'dev',
-        modes: ['plan', 'implement'],
+        modes: isBackup ? [] : ['plan', 'implement'],
         bootstrap: 'none',
-        enabled: true,
-        readOnly: false,
-        dashboardOnly: false,
+        enabled: !isBackup,
+        readOnly: isBackup,
+        dashboardOnly: isBackup,
+        ...(isBackup ? { isThirdPartyMirror: true, projectSync: false } : { isThirdPartyMirror: false }),
         autoDiscovered: true,
         hasLocalClone,
         cloneTargetDir: managedPath,
